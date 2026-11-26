@@ -1,0 +1,30 @@
+# Build output and local runtime data
+/target/
+**/__pycache__/
+*.pyc
+
+# User configuration and local paths
+victory.toml
+*.local.toml
+
+# Game-supplied or game-derived material
+*.rpf
+*.xvd
+*.ttpf
+*.exe
+*.dll
+*.pdb
+*.dmp
+*.crash.log
+*.cdxil
+*.dxil
+*.spv
+*.log
+*.out.txt
+*.err.txt
+
+# Editor / OS metadata
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
