@@ -1175,6 +1175,81 @@ fn meeting_mode() -> u32 {
     if super::group_sync() == 0 { 8 } else { 1 | 8 }
 }
 
+/// Legacy conservative LDS meeting plan, kept for programs outside the exact
+/// allocation kernels. The newer [`super::lds`] analysis proves more cases, but
+/// a program it cannot classify must retain the translator's previous fallback
+/// instead of losing all Wave32 support.
+fn legacy_lds_meetings(
+    p: &crate::ir::Program,
+    st: &Structured,
+    all: &[bool],
+) -> Option<Vec<(bool, bool)>> {
+    let n = st.exits.len();
+    let succ = |b: usize| -> Vec<usize> {
+        match st.exits[b] {
+            LaneExit::Jump(t) => vec![t],
+            LaneExit::Branch {
+                taken, not_taken, ..
+            } => vec![taken, not_taken],
+            LaneExit::End | LaneExit::Indirect => Vec::new(),
+        }
+    };
+    let mut region: Vec<usize> = (0..n).collect();
+    fn find(region: &mut [usize], mut b: usize) -> usize {
+        while region[b] != b {
+            region[b] = region[region[b]];
+            b = region[b];
+        }
+        b
+    }
+    for b in 0..n {
+        for t in succ(b) {
+            if !all[b] && !all[t] {
+                let (x, y) = (find(&mut region, b), find(&mut region, t));
+                region[x] = y;
+            }
+        }
+    }
+    let mut reads = vec![false; n];
+    let mut writes = vec![false; n];
+    for (b, block) in p.blocks.iter().enumerate().take(n) {
+        if all[b] {
+            continue;
+        }
+        let r = find(&mut region, b);
+        for i in &block.insts {
+            let name = i.name();
+            if !matches!(i.fields, Fields::Ds { .. })
+                || name.starts_with("ds_swizzle")
+                || name.contains("permute")
+            {
+                continue;
+            }
+            if name.starts_with("ds_read") {
+                reads[r] = true;
+            } else {
+                writes[r] = true;
+            }
+        }
+    }
+    if (0..n).any(|r| reads[r] && writes[r]) {
+        return None;
+    }
+    let mut meet = vec![(false, false); n];
+    for b in 0..n {
+        for t in succ(b) {
+            if all[b] && !all[t] {
+                let r = find(&mut region, t);
+                meet[b].1 |= reads[r] || writes[r];
+            } else if !all[b] && all[t] {
+                let r = find(&mut region, b);
+                meet[t].0 |= reads[r] || writes[r];
+            }
+        }
+    }
+    Some(meet)
+}
+
 /// Masks held as numbers or constant lane sets in guards or lane branches: the lane tests its
 /// own bit by its console lane.
 fn lane_constant_masks(st: &Structured) -> bool {
@@ -1721,14 +1796,38 @@ impl<'a> Lower<'a> {
                         || !x.st.wide.is_empty();
                     if !crosses && (s.lds_dwords == 0 || group <= 32) {
                         wave = 32;
-                    } else if let Some(_all) = all_lane_blocks(x.st) {
+                    } else if let Some(all) = all_lane_blocks(x.st) {
                         let lds_ok = if s.lds_dwords > 0 && group > 32 {
-                            lds.as_ref().is_some()
+                            if lds.is_some() {
+                                true
+                            } else {
+                                let lds = |i: &Inst| {
+                                    matches!(i.fields, Fields::Ds { .. })
+                                        && !(i.name().starts_with("ds_swizzle")
+                                            || i.name().contains("permute"))
+                                };
+                                let direct = p.blocks.iter().enumerate().all(|(b, blk)| {
+                                    blk.insts.iter().all(|inst| {
+                                        !lds(inst) || all.get(b).copied().unwrap_or(false)
+                                    })
+                                });
+                                if direct {
+                                    true
+                                } else if let Some(meet) = legacy_lds_meetings(p, x.st, &all) {
+                                    lds_meet = Some((all.clone(), meet));
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
                         } else {
                             true
                         };
                         if lds_ok {
                             wave = 32;
+                            if s.lds_dwords > 0 && group > 32 && lds.is_none() {
+                                split_lds = true;
+                            }
                             if let Some(analysis) = &lds
                                 && analysis.has_shared()
                                 && s.lds_dwords > 0
