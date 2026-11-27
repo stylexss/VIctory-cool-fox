@@ -131,67 +131,29 @@ pub(crate) fn u64_at(data: &[u8], at: usize) -> Result<u64, ShaderError> {
         .ok_or(ShaderError::Malformed("truncated"))
 }
 
-/// Builds a container from parts. Sizes come from our own encoder; use
-/// [`try_build`] for data that came from outside the process.
+/// Builds a container from parts (test helper).
+#[cfg(test)]
 pub fn build(parts: &[(FourCC, &[u8])]) -> Vec<u8> {
-    try_build(parts).expect("DXBC parts fit in a container")
-}
-
-/// Builds a checked DXBC container, rejecting sizes the format cannot hold.
-pub fn try_build(parts: &[(FourCC, &[u8])]) -> Result<Vec<u8>, ShaderError> {
-    if parts.len() > MAX_PARTS {
-        return Err(ShaderError::Malformed("implausible part count"));
-    }
-    let table = HEADER_SIZE
-        .checked_add(
-            parts
-                .len()
-                .checked_mul(4)
-                .ok_or(ShaderError::Malformed("part table too large"))?,
-        )
-        .ok_or(ShaderError::Malformed("part table too large"))?;
-    let total = parts.iter().try_fold(table, |total, (_, data)| {
-        total
-            .checked_add(8)
-            .and_then(|n| n.checked_add(data.len()))
-            .filter(|&n| n <= u32::MAX as usize)
-            .ok_or(ShaderError::Malformed("container too large"))
-    })?;
-    let mut out = Vec::new();
-    out.try_reserve_exact(total)
-        .map_err(|_| ShaderError::Malformed("container allocation failed"))?;
-    out.resize(total, 0);
-    out[..4].copy_from_slice(b"DXBC");
-    out[4..20].fill(0);
-    out[0x14..0x16].copy_from_slice(&1u16.to_le_bytes());
-    out[0x18..0x1c].copy_from_slice(&(total as u32).to_le_bytes());
-    out[0x1c..0x20].copy_from_slice(&(parts.len() as u32).to_le_bytes());
+    let table = HEADER_SIZE + 4 * parts.len();
+    let total = table + parts.iter().map(|(_, d)| 8 + d.len()).sum::<usize>();
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(b"DXBC");
+    out.extend_from_slice(&[0; 16]);
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(total as u32).to_le_bytes());
+    out.extend_from_slice(&(parts.len() as u32).to_le_bytes());
     let mut offset = table;
-    for (i, (_, data)) in parts.iter().enumerate() {
-        out[HEADER_SIZE + 4 * i..HEADER_SIZE + 4 * (i + 1)]
-            .copy_from_slice(&(offset as u32).to_le_bytes());
-        offset += 8 + data.len();
+    for (_, d) in parts {
+        out.extend_from_slice(&(offset as u32).to_le_bytes());
+        offset += 8 + d.len();
     }
-    for (i, (fourcc, data)) in parts.iter().enumerate() {
-        let offset = u32::from_le_bytes(
-            out[HEADER_SIZE + 4 * i..HEADER_SIZE + 4 * (i + 1)]
-                .try_into()
-                .expect("four bytes"),
-        ) as usize;
-        out[offset..offset + 4].copy_from_slice(&fourcc.0);
-        out[offset + 4..offset + 8].copy_from_slice(&(data.len() as u32).to_le_bytes());
-        out[offset + 8..offset + 8 + data.len()].copy_from_slice(data);
+    for (fourcc, d) in parts {
+        out.extend_from_slice(&fourcc.0);
+        out.extend_from_slice(&(d.len() as u32).to_le_bytes());
+        out.extend_from_slice(d);
     }
-    Ok(out)
-}
-
-/// Wraps a serialized FSPX native compute program in the `ACCC` container the
-/// shader translator already consumes.
-pub fn build_accc(part: &[u8]) -> Result<Vec<u8>, ShaderError> {
-    if !part.starts_with(b"FSPX") {
-        return Err(ShaderError::Malformed("ACCC part is not FSPX"));
-    }
-    try_build(&[(FourCC::ACCC, part)])
+    out
 }
 
 #[cfg(test)]
@@ -206,18 +168,6 @@ mod tests {
         assert_eq!(c.part(FourCC::SFI0).unwrap().data, &[1, 2, 3, 4]);
         assert_eq!(c.part(FourCC::HASH).unwrap().data.len(), 20);
         assert!(c.part(FourCC::DXIL).is_none());
-    }
-
-    #[test]
-    fn builds_a_checked_accc_container() {
-        let part = b"FSPX synthetic payload";
-        let bytes = build_accc(part).unwrap();
-        let c = Container::parse(&bytes).unwrap();
-        assert_eq!(c.parts.len(), 1);
-        assert_eq!(c.part(FourCC::ACCC).unwrap().data, part);
-        assert!(c.part(FourCC::DXIL).is_none());
-        assert!(build_accc(b"not FSPX").is_err());
-        assert!(try_build(&vec![(FourCC::HASH, &[][..]); MAX_PARTS + 1]).is_err());
     }
 
     #[test]

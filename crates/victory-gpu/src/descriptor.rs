@@ -96,8 +96,6 @@ impl Heap {
                 let step = u64::from(increment(self.desc.kind)?);
                 let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
                 for i in pending.drain(..) {
-                    // `i` is a title index. `HostHeap::mirror` resolves it to
-                    // a stable physical slot before making the descriptor.
                     h.mirror(i, self.start + u64::from(i) * step, false);
                 }
                 Some(h)
@@ -151,8 +149,6 @@ fn mirror(handle: u64) {
     let Some(index) = heap.index(handle) else {
         return;
     };
-    // Title indices stay in `pending` and in every bookkeeping structure;
-    // the host heap owns their physical-slot resolution.
     let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
     match heap.host.get() {
         None => pending.push(index),
@@ -343,10 +339,9 @@ pub(crate) fn sync_heaps() {
             continue;
         };
         let step = u64::from(step);
-        // Bookkeeping follows the title's indices, including indices beyond a
-        // portable host heap's static physical slots. Stage 2 resolves those
-        // through the GPU-visible map before making their descriptors.
-        let mirrored_count = host.indexed_title_count();
+        // Capped host heaps have no counterparts for the title slots reserved
+        // for per-draw tables; raw writes there must not be mirrored.
+        let mirrored_count = heap.desc.count.min(host.count());
         // The records of some frames ago that no draw read through a table
         // since: a shader may pick them by index.
         let before = host.copied_before(frame);
@@ -652,12 +647,7 @@ pub(crate) fn lent_heap() -> Option<usize> {
         // SAFETY: registered heaps are live (removed when dropped).
         .map(|&(_, _, h)| (h, unsafe { &*(h as *const Heap) }))
         .filter(|(_, heap)| !heap.samplers() && matches!(heap.host.get(), Some(Some(_))))
-        .max_by_key(|(_, heap)| {
-            heap.host
-                .get()
-                .and_then(Option::as_ref)
-                .map_or(0, host::HostHeap::title_count)
-        })
+        .max_by_key(|(_, heap)| heap.desc.count)
         .map(|(h, _)| h)
 }
 
@@ -697,7 +687,7 @@ pub(crate) fn with_view_heap<T>(f: impl FnOnce(&host::HostHeap) -> T) -> Option<
         .map(|&(_, _, at)| unsafe { &*(at as *const Heap) })
         .filter(|heap| !heap.samplers())
         .filter_map(|heap| heap.host.get()?.as_ref())
-        .max_by_key(|host| host.indexed_title_count())?;
+        .max_by_key(|host| host.count())?;
     Some(f(host))
 }
 

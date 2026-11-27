@@ -89,8 +89,6 @@ fn build() -> [u8; 32] {
     });
     let mut hash = blake3::Hasher::new();
     hash.update(fixed);
-    // The fifth host-setting word is VICTORY_VIEW_REMAP: identity translations
-    // must never be served to a run that resolves title indices through the map.
     for value in victory_shader::emit::host_settings() {
         hash.update(&value.to_le_bytes());
     }

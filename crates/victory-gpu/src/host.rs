@@ -8540,7 +8540,7 @@ fn front_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize)>
                 given[i] = part;
             }
             Touch::Part => part += 1,
-            Touch::Nothing => {}
+            Touch::Title | Touch::Nothing => {}
         }
     }
     spans.retain(|s| s.1 < s.2);
@@ -8553,6 +8553,8 @@ enum Touch {
     Refresh(usize, usize, usize),
     /// The copy is given to shaders.
     Write(usize),
+    /// Title memory is written.
+    Title,
     Nothing,
     /// Another part of the submission begins.
     Part,
@@ -8577,6 +8579,7 @@ fn written_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize
                     span.2 = true;
                 }
             }
+            Touch::Title => break,
             Touch::Nothing | Touch::Part => {}
         }
     }

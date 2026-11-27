@@ -306,6 +306,8 @@ fn rest() -> u32 {
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
+    #[cfg(feature = "diagnostics")]
+    let batched = source == batch::SOURCE;
     let source = &format!(
         "#define WIDEST {}u\n#define REST {}\n{source}",
         widest(amd(device)),

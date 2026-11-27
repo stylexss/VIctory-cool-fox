@@ -1,12 +1,9 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
-rem Proven Series X profile for the RTX 3060 / 16 GB host.
-rem Keeps all world rendering enabled; ray tracing stays off.
+rem Known-good Series X profile (Test 6): 1080p, bounded texture memory,
+rem aggressive idle-texture eviction, ray tracing off.
 
 if not defined VICTORY_BVH_BUILDER set "VICTORY_BVH_BUILDER=0"
-rem Experimental visual fixes stay opt-in until a full title regression passes.
-if not defined VICTORY_VIEW_REMAP set "VICTORY_VIEW_REMAP=0"
-if not defined VICTORY_DESERIALIZE_COMPUTE set "VICTORY_DESERIALIZE_COMPUTE=0"
 if not defined VICTORY_DISPLAY_MODE set "VICTORY_DISPLAY_MODE=1920x1080"
 if not defined VICTORY_TEXTURE_KEEP set "VICTORY_TEXTURE_KEEP=0"
 if not defined VICTORY_TEXTURE_BUDGET_MB set "VICTORY_TEXTURE_BUDGET_MB=4096"

@@ -176,12 +176,6 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let cli = Cli::parse();
-    // Experimental title-index to physical-view-slot remapping. The exact
-    // value `1` opts in; the shader cache and translation fingerprint include
-    // this choice. The fast launchers do not set it yet.
-    victory_shader::emit::set_view_remap(
-        std::env::var_os("VICTORY_VIEW_REMAP").is_some_and(|v| v == "1"),
-    );
     match cli.command {
         Command::Inspect {
             file,

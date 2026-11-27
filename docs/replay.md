@@ -70,7 +70,7 @@ with the presented one.
 | `--no-merge` | copies of what the CPU wrote also overwrite the card's own results (below) |
 | `--skip-shader <text>` | leaves out what runs pipelines with the text in their name or DXIL hash (repeatable) |
 | `--shaders <folder>` | takes shaders from the folder where it has them: `<hash>.dxil`, by the hash the runtime names the title's shader by (a pass of ours: its own DXIL hash); with `--compare --shaders-b <folder>` a second set, turn by turn with the first |
-| `--retranslate <folder>` | only writes that folder: the capture's shaders translated by this build with the `VICTORY_*` switches of this run (`--view-limit`, `--raw-views`: the view heap's null slot and where raw views start, as the capture's shaders have them; `--view-remap`: resolve title view indices through the GPU map) |
+| `--retranslate <folder>` | only writes that folder: the capture's shaders translated by this build with the `VICTORY_*` switches of this run (`--view-limit`, `--raw-views`: the view heap's null slot and where raw views start, as the capture's shaders have them) |
 | `--no-restore` | leaves what a loop changed, and makes no copies to restore from (of a capture that does not fit in the card's memory with them) |
 | `--pace <ms>` | a wait after each submission sent: the card stands idle between them, as in a game that prepares the next one |
 | `--awake` | keeps the card's clocks up (`VICTORY_CARD_AWAKE=1`) |
@@ -81,31 +81,6 @@ Use the median of several loops; the first is slower. An experiment that
 leaves out waits or work can draw another picture and, with wild data, lose
 the device: save work in other programs first. Do not run the title at the
 same time.
-
-### Experimental view-index remapping
-
-`VICTORY_VIEW_REMAP=1` opts a live run and the offline translator into the
-GPU-resident title-index to physical-slot map (`t251`). It is off otherwise,
-and the fast launchers do not enable it yet. The choice is part of the shader
-cache key, so identity and remapped translations never share an entry.
-
-For an offline validation run, give the translator the same null slot the
-host will use:
-
-    VICTORY_VIEW_REMAP=1 VICTORY_VIEW_LIMIT=2097151 victory translate <paths> --validate --pipelines
-
-For a capture, retranslate with the recorded heap settings and the explicit
-replay flag:
-
-    victory replay <folder> --retranslate <shader-folder> --view-limit 2097151 --raw-views 2097152 --view-remap
-
-`--view-remap` only changes `--retranslate`. Running those shaders in a replay
-or live title still needs `VICTORY_VIEW_REMAP=1` in that process, so the host
-creates and binds the matching map. Do not mix remapped shaders with an
-identity host heap. Descriptor mirroring allocates and publishes mappings on
-capped heaps; an entry that has not been mirrored, or could not be allocated,
-intentionally reads the null view. Identity-sized heaps start with an identity
-map.
 
 ## What draws a pixel
 

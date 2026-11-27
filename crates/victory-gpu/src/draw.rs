@@ -10,7 +10,6 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use victory_shader::emit::VIEW_DYNAMIC_TAG;
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{ResourceType, RootType, UsedResource};
 
@@ -90,29 +89,6 @@ impl TablePlan {
         }
         Self { groups, direct }
     }
-}
-
-/// The byte offset a fresh dynamic table gives the shader. With remapping,
-/// its high bit says that the index is already physical and must bypass the
-/// title-index map (`emit::lower::remap_index`).
-fn dynamic_table_offset(first: u32, remap: bool) -> u32 {
-    let offset = first * 32;
-    if remap {
-        offset | VIEW_DYNAMIC_TAG
-    } else {
-        offset
-    }
-}
-
-/// A host-issued table or memory-view index with its dynamic tag removed.
-fn physical_table_offset(offset: u32) -> u32 {
-    offset & !VIEW_DYNAMIC_TAG
-}
-
-/// `USER_MEMORY_BASE` is a physical dynamic index under remapping, never a
-/// title descriptor index. Keep the tag so lowering can identify that path.
-fn memory_base_word(base: u32, remap: bool) -> u32 {
-    if remap { base | VIEW_DYNAMIC_TAG } else { base }
 }
 
 impl TableGroup {
@@ -1455,10 +1431,7 @@ impl State {
             USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
         };
         if kind == USER_MEMORY_BASE {
-            return match memory {
-                Some(memory) => memory_base_word(memory.base, victory_shader::emit::view_remap()),
-                None => 0,
-            };
+            return memory.map_or(0, |m| m.base);
         }
         // All of every group, unless the dispatch says otherwise.
         if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
@@ -1865,30 +1838,6 @@ impl State {
             }
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
-                    if srv && slot == victory_shader::emit::SLOT_VIEW_MAP {
-                        // Ours: title view index to physical heap slot. This
-                        // root SRV needs no bindless buffer/texture sweep.
-                        match self.heap_view_map(list) {
-                            Some(gpu) => {
-                                // SAFETY: an open list; the upload buffer is
-                                // kept by the list and holds the live map.
-                                unsafe {
-                                    if compute {
-                                        l.SetComputeRootShaderResourceView(param, gpu);
-                                    } else {
-                                        l.SetGraphicsRootShaderResourceView(param, gpu);
-                                    }
-                                }
-                            }
-                            None => {
-                                once!(
-                                    "a remapped shader without a bound view heap and its view map"
-                                );
-                                return false;
-                            }
-                        }
-                        continue;
-                    }
                     if srv && slot == victory_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
                         if let Some(m) = &memory {
@@ -2304,28 +2253,6 @@ impl State {
         HEAP_SPLIT[2].fetch_add(refreshed.elapsed().as_nanos() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
         HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-        Some(gpu)
-    }
-
-    /// The GPU address of the bound view heap's title-to-physical map. Binding
-    /// it only keeps the upload buffer alive; unlike `heap_buffers`, it does not
-    /// walk or refresh the heap's views.
-    fn heap_view_map(&self, list: &HostList) -> Option<u64> {
-        let heap = self
-            .heaps
-            .iter()
-            .filter(|&&h| h != 0)
-            .map(|&h| crate::descriptor::heap(h as This))
-            .find(|h| !h.samplers())?;
-        let host = heap.host()?;
-        let gpu = host.view_map_gpu()?;
-        // Bit 2 distinguishes this aligned buffer address from the stride
-        // table's list key (`| 1`) and guest resource pointers.
-        if list.first_use(gpu as usize | 4)
-            && let Some(buffer) = host.view_map_buffer()
-        {
-            list.keep(buffer);
-        }
         Some(gpu)
     }
 
@@ -3528,18 +3455,10 @@ impl State {
                 Some(m) => m.1,
                 None => self.user_value(true, slot, RootType::Table, 0),
             };
-            // The stand-in runs on the CPU and binds physical descriptors
-            // directly; the shader-facing dynamic tag is not part of the offset.
-            let dynamic = start & VIEW_DYNAMIC_TAG != 0;
-            let start = physical_table_offset(start);
-            let mut index = (start + offset * 4) / 32;
-            if !dynamic && victory_shader::emit::view_remap() {
-                index = heap.mapped_view(index)?;
-            }
             let host = crate::resource::host_resource(resource as This)?;
             // SAFETY: a live resource.
             let desc = unsafe { host.GetDesc() };
-            Some((desc, heap.gpu_handle(index)))
+            Some((desc, heap.gpu_handle((start + offset * 4) / 32)))
         };
         let at = match role {
             Role::Resolve => LIGHT,
@@ -3639,26 +3558,8 @@ impl State {
                     _ => self.user_value(compute, u.slot, u.root, u.dword),
                 };
                 let _ = write!(text, " u{}={v:#x}", u.index);
-                let dynamic = v & victory_shader::emit::VIEW_DYNAMIC_TAG != 0;
-                let index = if u.root == RootType::Table {
-                    physical_table_offset(v) / 32
-                } else if matches!(
-                    u.root,
-                    RootType::Other(victory_shader::emit::USER_MEMORY_BASE)
-                ) {
-                    physical_table_offset(v)
-                } else {
-                    v
-                };
-                let described = match (u.root, views) {
-                    (_, Some(heap)) if dynamic => heap.describe_slot(index),
-                    (RootType::Table, Some(heap)) if victory_shader::emit::view_remap() => heap
-                        .mapped_view(index)
-                        .and_then(|physical| heap.describe_slot(physical)),
-                    (_, Some(heap)) => heap.describe_slot(index),
-                    _ => None,
-                };
-                if let Some(slot) = described {
+                let index = if u.root == RootType::Table { v / 32 } else { v };
+                if let Some(slot) = views.and_then(|h| h.describe_slot(index)) {
                     let _ = write!(text, " [heap {index}: {slot}]");
                 }
             }
@@ -3879,10 +3780,7 @@ impl State {
         let title = heap.handle(index).and_then(crate::descriptor::view);
         let host: String = heap
             .host()
-            .and_then(|h| {
-                h.mapped_view(index)
-                    .and_then(|physical| h.describe_slot(physical))
-            })
+            .and_then(|h| h.describe_slot(index))
             .unwrap_or_else(|| "none".into())
             .chars()
             .take(90)
@@ -4088,9 +3986,8 @@ impl State {
             let needs_snapshot = group.has_cbv
                 || match self.roots_ref(compute).get(usize::from(slot)) {
                     Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|heap| {
-                        heap.host().is_some_and(|host| {
-                            group.needs_snapshot(heap, host.title_count(), table)
-                        })
+                        heap.host()
+                            .is_some_and(|host| group.needs_snapshot(heap, host.count(), table))
                     }),
                     _ => false,
                 };
@@ -4176,10 +4073,7 @@ impl State {
                     if *depth {
                         TESTED_DEPTH.set((reader.3, true));
                     }
-                    made.push((
-                        slot,
-                        dynamic_table_offset(first, victory_shader::emit::view_remap()),
-                    ));
+                    made.push((slot, first * 32));
                     continue;
                 }
                 let depth_before = TESTED_DEPTH.get();
@@ -4215,10 +4109,7 @@ impl State {
                         known.ready.push((reader, depth));
                     }
                 }
-                made.push((
-                    slot,
-                    dynamic_table_offset(first, victory_shader::emit::view_remap()),
-                ));
+                made.push((slot, first * 32));
                 continue;
             }
             let Some(first) = host.dynamic(n).or_else(|| {
@@ -4242,11 +4133,7 @@ impl State {
                 .push((std::ptr::from_ref(heap) as usize, first, n));
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
-            let title_first = heap.index(table).filter(|first| {
-                first
-                    .checked_add(n)
-                    .is_some_and(|end| end <= host.title_count())
-            });
+            let title_first = heap.index(table).filter(|first| first + n <= host.count());
             // They are such a table's, whatever they hold. (Of a big one,
             // which may lie over slots shaders pick by index, only the ones
             // the shader names.)
@@ -4359,10 +4246,7 @@ impl State {
                     }
                 }
             }
-            made.push((
-                slot,
-                dynamic_table_offset(first, victory_shader::emit::view_remap()),
-            ));
+            made.push((slot, first * 32));
         }
         made
     }
@@ -5452,29 +5336,6 @@ mod tests {
         assert_eq!(staging_budget_per_frame(Some(20 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(24 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(32 * GIB)), 384 * MIB);
-    }
-}
-
-#[cfg(test)]
-mod view_remap_tests {
-    use super::*;
-
-    #[test]
-    fn dynamic_tables_and_memory_views_carry_the_physical_tag() {
-        assert_eq!(dynamic_table_offset(3, false), 3 * 32);
-        assert_eq!(dynamic_table_offset(3, true), VIEW_DYNAMIC_TAG | 3 * 32);
-        assert_eq!(physical_table_offset(dynamic_table_offset(3, true)), 3 * 32);
-        assert_eq!(memory_base_word(123, false), 123);
-        assert_eq!(memory_base_word(123, true), VIEW_DYNAMIC_TAG | 123);
-        assert_eq!(physical_table_offset(memory_base_word(123, true)), 123);
-    }
-
-    #[test]
-    fn the_dynamic_tag_survives_the_descriptor_size_shift() {
-        let byte = dynamic_table_offset(0x12345, true);
-        let index = byte >> 5;
-        assert_eq!(index & (VIEW_DYNAMIC_TAG >> 5), VIEW_DYNAMIC_TAG >> 5);
-        assert_eq!(physical_table_offset(byte) >> 5, 0x12345);
     }
 }
 

@@ -122,14 +122,9 @@ const MS_CLIP_CNTL: usize = 0x194;
 const MS_INFO: usize = 0x448;
 const FSPX_VERSION: u32 = 1;
 const FSPX_HEADER: usize = 0x10;
-const FSPX_ENTRY: usize = 16;
 const FSPX_PACKET: u32 = 0;
-const FSPX_PIPELINE_METADATA: u32 = 1;
 const FSPX_CODE: u32 = 6;
 const FSPX_METADATA: u32 = 7;
-/// A serialized native program is small. The bound also keeps corrupt
-/// descriptor sizes from driving a multi-gigabyte allocation.
-const MAX_FSPX_BYTES: usize = 64 << 20;
 const PACKET_THREADS: usize = 0x0c;
 const PACKET_FLAGS: usize = 0x12;
 const PACKET_WAVE32: u16 = 1 << 4;
@@ -476,19 +471,7 @@ pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
 ///         u8 resource kind (DXIL's), u8 0, u32 register
 ///   0x43  the shader hash (16 B); the last record
 /// ```
-struct FspxParts<'a> {
-    packet: &'a [u8],
-    code: &'a [u8],
-    metadata: &'a [u8],
-}
-
-/// Checks the whole FSPX index, not only the entries the decoder happens to
-/// need. Offsets may point into the table in a corrupt blob; accepting that
-/// would make the same bytes parse differently after they are copied.
-fn fspx_parts(part: &[u8]) -> Result<FspxParts<'_>, ShaderError> {
-    if part.get(..4) != Some(b"FSPX") {
-        return Err(Malformed("native blob lacks FSPX magic"));
-    }
+pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
     if u32_at(part, 4)? != FSPX_VERSION {
         return Err(Malformed("unknown FSPX version"));
     }
@@ -496,136 +479,22 @@ fn fspx_parts(part: &[u8]) -> Result<FspxParts<'_>, ShaderError> {
     if count > MAX_XDAT_ENTRIES {
         return Err(Malformed("implausible FSPX entry count"));
     }
-    if u32_at(part, 12)? as usize != part.len() {
-        return Err(Malformed("FSPX size disagrees"));
-    }
-    let table_end = FSPX_HEADER
-        .checked_add(
-            count
-                .checked_mul(FSPX_ENTRY)
-                .ok_or(Malformed("FSPX table too large"))?,
-        )
-        .ok_or(Malformed("FSPX table too large"))?;
-    let mut packet = None;
-    let mut code = None;
-    let mut metadata = None;
-    for i in 0..count {
-        let at = FSPX_HEADER + FSPX_ENTRY * i;
-        let kind = u32_at(part, at)?;
-        let offset = u32_at(part, at + 4)? as usize;
-        let size = u32_at(part, at + 8)? as usize;
-        if u32_at(part, at + 12)? != 0 {
-            return Err(Malformed("unknown FSPX entry reserved word"));
+    let entry = |kind: u32| -> Result<&[u8], ShaderError> {
+        for i in 0..count {
+            let at = FSPX_HEADER + 16 * i;
+            if u32_at(part, at)? == kind {
+                let (offset, size) = (u32_at(part, at + 4)?, u32_at(part, at + 8)?);
+                return bytes(part, offset.into(), size.into())
+                    .ok_or(Malformed("FSPX entry out of bounds"));
+            }
         }
-        let blob =
-            bytes(part, offset as u64, size as u64).ok_or(Malformed("FSPX entry out of bounds"))?;
-        if offset < table_end {
-            return Err(Malformed("FSPX entry overlaps its table"));
-        }
-        let slot = match kind {
-            FSPX_PACKET => &mut packet,
-            FSPX_CODE => &mut code,
-            FSPX_METADATA => &mut metadata,
-            _ => continue,
-        };
-        if slot.replace(blob).is_some() {
-            return Err(Malformed("duplicate FSPX entry"));
-        }
-    }
-    Ok(FspxParts {
-        packet: packet.ok_or(Malformed("FSPX packet entry missing"))?,
-        code: code.ok_or(Malformed("FSPX code entry missing"))?,
-        metadata: metadata.ok_or(Malformed("FSPX metadata entry missing"))?,
-    })
-}
-
-/// Rebuilds the FSPX payload serialized in a D3D12.X pipeline descriptor.
-/// The four blobs keep their exact bytes; only the container around them is
-/// made here. The result is checked by the same native-program decoder used
-/// for an `ACCC` shader container.
-pub fn build_fspx(
-    packet: &[u8],
-    pipeline_metadata: &[u8],
-    code: &[u8],
-    program_metadata: &[u8],
-) -> Result<Vec<u8>, ShaderError> {
-    if packet.len() < PACKET_RSRC2 + 4 {
-        return Err(Malformed("FSPX packet too short"));
-    }
-    if code.is_empty() || !code.len().is_multiple_of(4) {
-        return Err(Malformed("FSPX code is not whole dwords"));
-    }
-    if program_metadata.len() < FSPX_RECORDS {
-        return Err(Malformed("FSPX program metadata too short"));
-    }
-    let blobs: [(u32, &[u8]); 4] = [
-        (FSPX_PACKET, packet),
-        (FSPX_PIPELINE_METADATA, pipeline_metadata),
-        (FSPX_CODE, code),
-        (FSPX_METADATA, program_metadata),
-    ];
-    let mut offsets = [0u32; 4];
-    let mut total = FSPX_HEADER + FSPX_ENTRY * blobs.len();
-    for (i, (_, blob)) in blobs.iter().enumerate() {
-        total = total.next_multiple_of(FSPX_ENTRY);
-        if total > MAX_FSPX_BYTES || total > u32::MAX as usize {
-            return Err(Malformed("FSPX payload too large"));
-        }
-        offsets[i] = total as u32;
-        total = total
-            .checked_add(blob.len())
-            .ok_or(Malformed("FSPX payload too large"))?;
-        if total > MAX_FSPX_BYTES || total > u32::MAX as usize {
-            return Err(Malformed("FSPX payload too large"));
-        }
-    }
-    let mut out = Vec::new();
-    out.try_reserve_exact(total)
-        .map_err(|_| Malformed("FSPX payload allocation failed"))?;
-    out.resize(total, 0);
-    out[..4].copy_from_slice(b"FSPX");
-    out[4..8].copy_from_slice(&FSPX_VERSION.to_le_bytes());
-    out[8..12].copy_from_slice(&(blobs.len() as u32).to_le_bytes());
-    out[12..16].copy_from_slice(&(total as u32).to_le_bytes());
-    for (i, (kind, blob)) in blobs.iter().enumerate() {
-        let at = FSPX_HEADER + FSPX_ENTRY * i;
-        out[at..at + 4].copy_from_slice(&kind.to_le_bytes());
-        out[at + 4..at + 8].copy_from_slice(&offsets[i].to_le_bytes());
-        out[at + 8..at + 12].copy_from_slice(&(blob.len() as u32).to_le_bytes());
-        let offset = offsets[i] as usize;
-        out[offset..offset + blob.len()].copy_from_slice(blob);
-    }
-    let programs = native_programs(&out)?;
-    if programs.len() != 1 || programs[0].stage != HwStage::Cs {
-        return Err(Malformed(
-            "FSPX payload does not hold exactly one compute program",
-        ));
-    }
-    let StageIo::Cs(cs) = &programs[0].io else {
-        return Err(Malformed("FSPX payload is not a compute program"));
+        Err(Malformed("FSPX entry missing"))
     };
-    if cs.threads.contains(&0) {
-        return Err(Malformed("FSPX compute thread-group size is zero"));
-    }
-    Ok(out)
-}
-
-pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
-    let parts = fspx_parts(part)?;
-    let packet = parts.packet;
-    let code = parts.code;
-    let meta = parts.metadata;
-    if u32_at(meta, 0)? != 0x403 {
-        return Err(Malformed("unknown FSPX program metadata version"));
-    }
-    if u32_at(meta, 4)? as usize != meta.len().saturating_sub(0x14) {
-        return Err(Malformed("FSPX program metadata size disagrees"));
-    }
+    let packet = entry(FSPX_PACKET)?;
+    let code = entry(FSPX_CODE)?;
+    let meta = entry(FSPX_METADATA)?;
     if u32_at(meta, 8)? as usize * 4 != code.len() {
         return Err(Malformed("FSPX code size disagrees"));
-    }
-    if meta.len() < FSPX_RECORDS || !(meta.len() - FSPX_RECORDS).is_multiple_of(FSPX_RECORD) {
-        return Err(Malformed("truncated FSPX metadata record"));
     }
     let wave64 = u16_at(packet, PACKET_FLAGS)? & PACKET_WAVE32 == 0;
     // VGPRs in granules of 4 (wave64) or 8 (wave32).
@@ -666,8 +535,6 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
         let sgprs = match root {
             RootType::Table => 1,
             RootType::Descriptor => 2,
-            RootType::Constants => u32::from(u.dwords),
-            RootType::ResourceHeap | RootType::SamplerHeap => 1,
             // The code holds its words; no user data.
             RootType::ImmediateSampler => 0,
             _ => return Err(Malformed("an FSPX resource of an unknown root type")),
@@ -1355,115 +1222,6 @@ mod tests {
         let at = FSSM_HEADER + slot(HwStage::Ls);
         bad_record[at..at + 8].copy_from_slice(&u64::MAX.to_le_bytes());
         assert!(native_programs(&part(&[(KIND_NATIVE, &xbch(&bad_record))])).is_err());
-    }
-
-    fn compute_blobs() -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
-        let code = [0x00, 0x00, 0x81, 0xBF]; // s_endpgm
-        let mut packet = vec![0u8; 0x1c];
-        packet[0x0c..0x12].copy_from_slice(&[8, 0, 2, 0, 1, 0]);
-        packet[0x14..0x18].copy_from_slice(&3u32.to_le_bytes()); // 16 VGPRs
-        let pipeline_metadata = b"pipeline metadata".to_vec();
-        let mut metadata = vec![0u8; FSPX_RECORDS + FSPX_RECORD];
-        metadata[..4].copy_from_slice(&0x403u32.to_le_bytes());
-        let metadata_size = (metadata.len() - 0x14) as u32;
-        metadata[4..8].copy_from_slice(&metadata_size.to_le_bytes());
-        metadata[8..12].copy_from_slice(&1u32.to_le_bytes());
-        metadata[16] = 0x40;
-        metadata[FSPX_RECORDS] = 0x43;
-        (packet, pipeline_metadata, code.to_vec(), metadata)
-    }
-
-    #[test]
-    fn builds_the_descriptor_fspx_payload_without_changing_its_blobs() {
-        let (packet, pipeline_metadata, code, metadata) = compute_blobs();
-        let built = build_fspx(&packet, &pipeline_metadata, &code, &metadata).unwrap();
-        assert!(built.starts_with(b"FSPX"));
-        assert_eq!(u32_at(&built, 8).unwrap(), 4);
-        assert_eq!(u32_at(&built, 12).unwrap() as usize, built.len());
-        let parts = fspx_parts(&built).unwrap();
-        assert_eq!(parts.packet, packet);
-        assert_eq!(parts.code, code);
-        assert_eq!(parts.metadata, metadata);
-        let entry = |kind| {
-            (0..4).find_map(|i| {
-                let at = FSPX_HEADER + FSPX_ENTRY * i;
-                (u32_at(&built, at).unwrap() == kind).then_some(at)
-            })
-        };
-        let at = entry(FSPX_PIPELINE_METADATA).unwrap();
-        let offset = u32_at(&built, at + 4).unwrap() as usize;
-        let size = u32_at(&built, at + 8).unwrap() as usize;
-        assert_eq!(&built[offset..offset + size], pipeline_metadata);
-        let programs = native_programs(&built).unwrap();
-        assert_eq!(programs.len(), 1);
-        assert_eq!(programs[0].stage, HwStage::Cs);
-        assert_eq!(
-            programs[0].io,
-            StageIo::Cs(ComputeIo {
-                rsrc2: 0,
-                threads: [8, 2, 1]
-            })
-        );
-    }
-
-    #[test]
-    fn fspx_constants_and_dynamic_heaps_have_root_parameters() {
-        let (packet, pipeline_metadata, code, _) = compute_blobs();
-        let mut metadata = vec![0u8; FSPX_RECORDS + 3 * FSPX_RECORD];
-        metadata[..4].copy_from_slice(&0x403u32.to_le_bytes());
-        let metadata_size = (metadata.len() - 0x14) as u32;
-        metadata[4..8].copy_from_slice(&metadata_size.to_le_bytes());
-        metadata[8..12].copy_from_slice(&1u32.to_le_bytes());
-        metadata[16] = 0x40;
-        for (i, (kind, root, dwords, user_data, slot)) in [
-            (2, 0, 8, 0, 0), // root constants
-            (0, 5, 4, 8, 1), // resource heap
-            (1, 6, 4, 9, 2), // sampler heap
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let e = &mut metadata[FSPX_RECORDS + i * FSPX_RECORD..][..FSPX_RECORD];
-            e[0] = 0x41;
-            e[4] = kind;
-            e[5] = root;
-            e[20] = dwords;
-            e[21] = user_data;
-            e[22] = slot;
-        }
-        let built = build_fspx(&packet, &pipeline_metadata, &code, &metadata).unwrap();
-        let programs = native_programs(&built).unwrap();
-        assert_eq!(programs.len(), 1);
-        let layout = &programs[0].layout;
-        assert_eq!(layout.len(), 3);
-        assert_eq!(layout[0].root, RootType::Constants);
-        assert_eq!(layout[0].sgprs, 8);
-        assert_eq!(layout[1].root, RootType::ResourceHeap);
-        assert_eq!(layout[1].sgprs, 1);
-        assert_eq!(layout[2].root, RootType::SamplerHeap);
-        assert_eq!(layout[2].sgprs, 1);
-    }
-
-    #[test]
-    fn fspx_builder_and_decoder_reject_bad_descriptor_blobs() {
-        let (packet, pipeline_metadata, code, metadata) = compute_blobs();
-        assert!(build_fspx(&packet[..4], &pipeline_metadata, &code, &metadata).is_err());
-        assert!(build_fspx(&packet, &pipeline_metadata, &code[..3], &metadata).is_err());
-        let mut zero_threads = packet.clone();
-        zero_threads[0x0c..0x12].fill(0);
-        assert!(build_fspx(&zero_threads, &pipeline_metadata, &code, &metadata).is_err());
-        let mut bad_metadata = metadata.clone();
-        bad_metadata[4..8].copy_from_slice(&0u32.to_le_bytes());
-        assert!(build_fspx(&packet, &pipeline_metadata, &code, &bad_metadata).is_err());
-
-        let good = build_fspx(&packet, &pipeline_metadata, &code, &metadata).unwrap();
-        let mut bad_size = good.clone();
-        bad_size[12..16].copy_from_slice(&0u32.to_le_bytes());
-        assert!(native_programs(&bad_size).is_err());
-        let mut duplicate = good.clone();
-        let second_kind = FSPX_HEADER + FSPX_ENTRY + 4;
-        duplicate[second_kind..second_kind + 4].copy_from_slice(&FSPX_PACKET.to_le_bytes());
-        assert!(native_programs(&duplicate).is_err());
     }
 
     #[test]

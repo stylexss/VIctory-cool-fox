@@ -359,18 +359,6 @@ pub(crate) fn bounded_root_srvs() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_ROOT_SRV_DIRECT").is_none())
 }
 
-/// Root SRVs supplied by the host rather than by a title root parameter. They
-/// stay root descriptors even when title root SRVs use bounded one-view tables.
-fn internal_srv(slot: u8) -> bool {
-    matches!(
-        slot,
-        victory_shader::emit::SLOT_STRIDES
-            | victory_shader::emit::SLOT_TABLE_STRIDES
-            | victory_shader::emit::SLOT_MEMORY
-            | victory_shader::emit::SLOT_VIEW_MAP
-    )
-}
-
 /// One stage of a host pipeline and where its bindings go.
 pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
@@ -542,7 +530,9 @@ impl HostPipeline {
                     let ours = if uav {
                         slot == victory_shader::emit::SLOT_FAULTS
                     } else {
-                        internal_srv(slot)
+                        slot == victory_shader::emit::SLOT_STRIDES
+                            || slot == victory_shader::emit::SLOT_TABLE_STRIDES
+                            || slot == victory_shader::emit::SLOT_MEMORY
                     };
                     if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV)
                         && !ours
@@ -1270,15 +1260,6 @@ mod tests {
             t.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
         }
         b
-    }
-
-    #[test]
-    fn the_view_map_is_an_internal_root_srv() {
-        assert!(internal_srv(victory_shader::emit::SLOT_VIEW_MAP));
-        assert!(internal_srv(victory_shader::emit::SLOT_STRIDES));
-        assert!(internal_srv(victory_shader::emit::SLOT_TABLE_STRIDES));
-        assert!(internal_srv(victory_shader::emit::SLOT_MEMORY));
-        assert!(!internal_srv(0), "a title root SRV stays a one-view table");
     }
 
     #[test]

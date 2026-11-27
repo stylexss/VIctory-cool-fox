@@ -1,7 +1,5 @@
 # VIctory on an RX 7900 XTX
 
-> **cool_fox local branch:** this checkout also contains the Series X / RTX 3060 work documented in [PROGRESS.md](PROGRESS.md), including shader/texture caching, the 1080p fast profile, pipeline deserialization, portable view remapping, and Wave64 lowering. The upstream AMD notes below are retained for reference.
-
 ## Run the codec_d Windows build
 
 Download and extract the Windows x64 ZIP from the [private releases](https://github.com/codec-d/cool_fox/releases/latest). Open PowerShell in the extracted folder and point the launcher at your own complete Xbox dump.

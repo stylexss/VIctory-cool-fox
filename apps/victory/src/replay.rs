@@ -214,10 +214,6 @@ pub(crate) struct Replay {
     view_limit: u32,
     #[arg(long, default_value_t = 0)]
     raw_views: u32,
-    /// With --retranslate: resolve title view indices through the GPU view
-    /// map (t251), as VICTORY_VIEW_REMAP=1 does for a live run.
-    #[arg(long)]
-    view_remap: bool,
     /// Use the D3D12 debug layer (slow).
     #[arg(long)]
     debug_layer: bool,
@@ -255,9 +251,7 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         });
     }
     if let Some(into) = &r.retranslate {
-        let remap =
-            r.view_remap || std::env::var_os("VICTORY_VIEW_REMAP").is_some_and(|v| v == "1");
-        return retranslate(&r.folder, into, r.view_limit, r.raw_views, remap);
+        return retranslate(&r.folder, into, r.view_limit, r.raw_views);
     }
     let until = match &r.until {
         Some(text) => Some(
@@ -450,7 +444,6 @@ fn retranslate(
     into: &std::path::Path,
     view_limit: u32,
     raw_views: u32,
-    view_remap: bool,
 ) -> Result<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let wanted = play::title_shaders(folder)?;
@@ -497,7 +490,6 @@ fn retranslate(
     victory_shader::emit::set_host_rdna(true);
     victory_shader::emit::set_view_heap_limit(view_limit);
     victory_shader::emit::set_raw_views(raw_views);
-    victory_shader::emit::set_view_remap(view_remap);
     let all: Vec<_> = wanted.iter().collect();
     let (next, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let started = std::time::Instant::now();

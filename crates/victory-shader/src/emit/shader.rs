@@ -29,22 +29,6 @@ pub const SLOT_STRIDES: u8 = 255;
 /// Kept distinct from [`SLOT_STRIDES`] so the host binds the table without
 /// running the full bindless heap buffer sweep.
 pub const SLOT_TABLE_STRIDES: u8 = 252;
-/// The root SRV `t<SLOT_VIEW_MAP>` in [`ROOT_CBV_SPACE`] of a shader translated
-/// with [`view_remap`]: a raw buffer of [`SLOT_VIEW_MAP_COUNT`] dwords, dword
-/// `i` the physical host-heap slot holding title descriptor slot `i`. The host
-/// keeps unmapped entries at its null slot. Stage 1 provides the table and its
-/// host-side allocation; shader lowering binds it in stage 2. Only title-derived
-/// indices are looked up; host-issued physical offsets for dynamic tables must
-/// bypass the map.
-pub const SLOT_VIEW_MAP: u8 = 251;
-/// Dwords of the [`SLOT_VIEW_MAP`] buffer. This covers the portable title-index
-/// range even when the physical descriptor heap is capped at 1,000,000 views.
-pub const SLOT_VIEW_MAP_COUNT: u32 = 1 << 21;
-/// Host-issued view offsets that are already physical heap indices, not title
-/// indices: the high bit of a dynamic descriptor table's byte offset, or of
-/// [`USER_MEMORY_BASE`]'s physical index. Lowering clears it instead of looking
-/// the value up in [`SLOT_VIEW_MAP`]. Title offsets and indices are below it.
-pub const VIEW_DYNAMIC_TAG: u32 = 1 << 31;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
@@ -177,22 +161,6 @@ pub fn set_view_heap_limit(null_slot: u32) {
 /// See [`VIEW_LIMIT`]: the null slot shaders translated now clamp view indices to (0: none).
 pub fn view_heap_limit() -> u32 {
     VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// Whether translated shaders resolve title descriptor indices through the
-/// host's GPU-resident view map (`VICTORY_VIEW_REMAP=1`; off by default).
-/// This is translation state, so it joins the translation fingerprint.
-static VIEW_REMAP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Tells translations made from now on whether view indices are remapped.
-/// The host sets this once, before it translates shaders or makes a view heap.
-pub fn set_view_remap(on: bool) {
-    VIEW_REMAP.store(on, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Whether translations made now resolve view indices through [`SLOT_VIEW_MAP`].
-pub fn view_remap() -> bool {
-    VIEW_REMAP.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Where the host's raw twins of its buffer views start in its view heaps (0: there are none).

@@ -90,7 +90,6 @@ mod diff_tests;
 pub mod host;
 #[cfg(all(test, windows))]
 mod intersect_tests;
-mod lds;
 mod lower;
 mod own_bits;
 #[cfg(all(test, windows))]
@@ -118,16 +117,15 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
-pub use lower::{set_host_max_wave, set_host_rdna};
+pub use lower::{host_settings, set_host_max_wave, set_host_rdna};
 pub use rect::rect_list_gs;
 pub use sampler::StaticSampler;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS,
-    SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_MAP,
-    SLOT_VIEW_MAP_COUNT, USER_DATA_SPACE, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE,
-    USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_DYNAMIC_TAG, VIEW_INTEGER,
-    VIEW_SIGNED, VIEW_STRIDE_BITS, raw_views, set_raw_views, set_view_heap_limit, set_view_remap,
-    view_heap_limit, view_remap,
+    SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE,
+    USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS,
+    USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, raw_views, set_raw_views,
+    set_view_heap_limit, view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -284,14 +282,6 @@ fn parse_set(value: Option<&str>, unset: u32, all: u32) -> u32 {
     parsed.map_or(unset, |n| n & all)
 }
 
-/// What the translator was told of the host, for a cache's key: the settings
-/// collected by the lowering and whether title view indices use the GPU-resident
-/// map. Kept here so stage 1 can extend the key without changing shader lowering.
-pub fn host_settings() -> [u32; 5] {
-    let [wave, limit, raw, rdna] = lower::host_settings();
-    [wave, limit, raw, rdna, u32::from(shader::view_remap())]
-}
-
 /// Everything a translation depends on besides the container: the
 /// translator's own source (hashed at build time), the value of every
 /// `VICTORY_*` switch it reads, the host facts the device hands it (widest
@@ -318,7 +308,6 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.extend_from_slice(&lower::host_rdna().to_le_bytes());
     out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
     out.extend_from_slice(&shader::raw_views().to_le_bytes());
-    out.push(u8::from(shader::view_remap()));
     out.extend_from_slice(&loop_limit().to_le_bytes());
     out.push(group_sync());
     out.extend_from_slice(&shader_opt().to_le_bytes());
@@ -470,9 +459,7 @@ pub fn emit(
     // body from being a block every lane runs.
     let stuck = match &original {
         Ok((_, wave)) => *wave == Some(64),
-        Err(ShaderError::Unsupported { what, .. }) => {
-            lower::needs_every_lane(what) || *what == lds::LDS_ANALYSIS
-        }
+        Err(ShaderError::Unsupported { what, .. }) => lower::needs_every_lane(what),
         Err(_) => false,
     };
     // (a mask with lanes elsewhere is only helped by the exact forms: not by each half-wave
@@ -497,17 +484,7 @@ pub fn emit(
         // the same way last of all, each half-wave giving its own results
         // (approximate: a tile-wide result becomes two half-tile ones);
         // `VICTORY_WAVE_LOCAL=idiom` refuses those instead.
-        // The runtime's names for these programs are BLAKE3 hashes, while
-        // `Container::digest` is the DXBC MD5.  Pin the two exact allocation
-        // kernels by their native instruction shapes so none can fall through
-        // to `local_any`; the water kernels use the exact acyclic widening
-        // route before any local fallback.
-        let required_exact = native.code.get(0x3a14..0x3a1c)
-            == Some(&[0x04, 0x00, 0x80, 0xd8, 0x03, 0x04, 0x00, 0x03][..])
-            || native.code.get(0x2b4..0x2bc)
-                == Some(&[0x04, 0x00, 0xd8, 0xd8, 0x09, 0x00, 0x0a, 0x00][..]);
-        let strict =
-            required_exact || std::env::var_os("VICTORY_WAVE_LOCAL").is_some_and(|v| v == "idiom");
+        let strict = std::env::var_os("VICTORY_WAVE_LOCAL").is_some_and(|v| v == "idiom");
         let idiom = |p: &ir::Program, st: &structure::Structured| match lower::wave_local(p, st) {
             Ok(()) => true,
             Err((offset, what)) => {
@@ -582,8 +559,6 @@ pub fn emit(
         // (`ptfx_CS_lightAtlas_Sprite` and `_Trail`). The 32-lane programs' form below, which
         // has no barrier, stays on.
         let wide_option = std::env::var_os("VICTORY_WAVE_WIDE");
-        let single_guest_wave = native.wave64
-            && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64);
         // Both archived kernels use one logical wave per group and have
         // validated wave32 PSOs on RTX. Explicit policy wins.
         let scene_kernel = matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
@@ -597,7 +572,7 @@ pub fn emit(
                     0x82, 0x9c, 0x1c
                 ]
             );
-        let wide_on = wide_enabled(scene_kernel, single_guest_wave, wide_option.as_deref());
+        let wide_on = wide_option.as_ref().map_or(scene_kernel, |v| v == "1");
         // A single guest wave can iterate an active-lane loop until both host
         // halves have finished. The precise latch and convergence conditions
         // for the driver compute route are checked by widen().
@@ -606,7 +581,6 @@ pub fn emit(
             && c.part(FourCC::ACCC).is_some()
             && matches!(&original, Err(ShaderError::Unsupported { what, .. })
                 if *what == lower::DIVERGENT_MASK_EXCHANGE);
-        let wide_policy = wide_policy(wide_option.as_deref(), driver_loop);
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
@@ -643,7 +617,7 @@ pub fn emit(
                         Some(p),
                     ];
                     if let Some(base) = bases.into_iter().flatten().next() {
-                        let again = widen(c, native, base, why, wide_policy);
+                        let again = widen(c, native, base, why, driver_loop);
                         report("wave-wide branches", &again);
                         if done(&again) {
                             return again.map(|(shader, _)| shader);
@@ -661,11 +635,7 @@ pub fn emit(
                 if let Some((p, st, io, res)) = f
                     && idiom(p, st) == exact
                 {
-                    let local = if exact {
-                        lower::with_local_waves_exact(|| emit_program(c, native, p, st, io, res))
-                    } else {
-                        lower::with_local_waves(|| emit_program(c, native, p, st, io, res))
-                    };
+                    let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                     report(
                         &format!(
                             "local waves ({}), {name}",
@@ -679,11 +649,7 @@ pub fn emit(
                 }
             }
             if idiom(p, st) == exact {
-                let local = if exact {
-                    lower::with_local_waves_exact(|| emit_program(c, native, p, st, io, res))
-                } else {
-                    lower::with_local_waves(|| emit_program(c, native, p, st, io, res))
-                };
+                let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                 report(
                     if exact {
                         "local waves (idiom)"
@@ -735,7 +701,7 @@ pub fn emit(
                 native,
                 p,
                 std::env::var_os("VICTORY_WAVE_WHY").is_some(),
-                WidePolicy::Explicit,
+                false,
             );
             match again {
                 Ok(_) => again,
@@ -771,46 +737,6 @@ pub fn emit(
     emit_program(c, native, &p, &st, &io, &res).and_then(supported)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WidePolicy {
-    /// `VICTORY_WAVE_WIDE` was explicit: keep the historical unrestricted widening.
-    Explicit,
-    /// Automatic widening may take only branches whose targets are both forward.
-    Acyclic,
-    /// The driver-loop route may widen its one proven backward latch.
-    DriverLoop,
-}
-
-/// A branch whose two successors are both later in reverse-postorder. Such a
-/// branch cannot form a loop latch, so every guest lane reaches a barrier put
-/// inside it when the group is one guest wave.
-fn forward_branch(p: &ir::Program, block: usize, rpo: &[usize]) -> bool {
-    match p.blocks[block].exit {
-        ir::Exit::Branch { taken, not_taken } => {
-            rpo[taken] > rpo[block] && rpo[not_taken] > rpo[block]
-        }
-        _ => false,
-    }
-}
-
-fn wide_enabled(
-    scene_kernel: bool,
-    single_guest_wave: bool,
-    option: Option<&std::ffi::OsStr>,
-) -> bool {
-    option.map_or(scene_kernel || single_guest_wave, |v| v == "1")
-}
-
-fn wide_policy(option: Option<&std::ffi::OsStr>, driver_loop: bool) -> WidePolicy {
-    if option.is_some() {
-        WidePolicy::Explicit
-    } else if driver_loop {
-        WidePolicy::DriverLoop
-    } else {
-        WidePolicy::Acyclic
-    }
-}
-
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
 /// branches around its cross-lane code taken wave-wide ([`structure::structure_wide`]): the
 /// lowering names the blocks where the two host waves must meet and could not
@@ -823,7 +749,7 @@ fn widen(
     native: &NativeProgram,
     p: &ir::Program,
     why: bool,
-    policy: WidePolicy,
+    active_loop_only: bool,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
     const NOT: ShaderError = ShaderError::Unsupported {
         offset: 0,
@@ -893,22 +819,7 @@ fn widen(
             }
             return r;
         }
-        if policy == WidePolicy::Acyclic {
-            let order = ir::reverse_postorder(&p.blocks);
-            let mut rpo = vec![0usize; p.blocks.len()];
-            for (i, &b) in order.iter().enumerate() {
-                rpo[b] = i;
-            }
-            if more.iter().any(|&b| !forward_branch(p, b, &rpo)) {
-                if why {
-                    eprintln!(
-                        "WAVE64-WIDE stopped before a backward branch: automatic widening is acyclic"
-                    );
-                }
-                return r;
-            }
-        }
-        if policy == WidePolicy::DriverLoop {
+        if active_loop_only {
             // Only a single backward branch on the SCC just set by
             // s_andn2_wrexec_b64. This instruction restricts EXEC to the
             // unfinished lanes. The guest repeats the loop if *either*
@@ -1349,27 +1260,6 @@ mod tests {
         for bad in ["", "0", "-5", "lots", "0x", "4294967296"] {
             assert_eq!(parse_loop_limit(Some(bad)), LOOP_LIMIT, "{bad:?}");
         }
-    }
-
-    #[test]
-    fn view_remapping_is_part_of_the_translation_key() {
-        struct Restore(bool);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                super::set_view_remap(self.0);
-            }
-        }
-        let restore = Restore(super::view_remap());
-        super::set_view_remap(false);
-        let settings = super::host_settings();
-        let identity = super::translation_fingerprint();
-        super::set_view_remap(true);
-        let remapped = super::host_settings();
-        assert_eq!(settings[4], 0);
-        assert_eq!(remapped[4], 1);
-        assert_eq!(&settings[..4], &remapped[..4]);
-        assert_ne!(identity, super::translation_fingerprint());
-        drop(restore);
     }
     use super::container::SigElement;
     use super::shader::Shader;

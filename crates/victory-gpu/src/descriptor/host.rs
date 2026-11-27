@@ -1,9 +1,9 @@
 //! Host descriptor heaps behind the title's shader-visible heaps (decision
-//! 0007, step 3). Translated shaders index the heaps directly. Legacy heaps
-//! keep the title's descriptor positions; with `VICTORY_VIEW_REMAP=1`, a GPU
-//! map resolves each title index to a stable physical slot. Descriptor,
-//! raw-twin, stride and retention state use physical slots, while buffer,
-//! texture and table bookkeeping keeps the title's indices.
+//! 0007, step 3). Translated shaders index the heaps directly at the
+//! title's descriptor positions, so each host heap keeps the title heap's
+//! order: slot `i` is made from what the title wrote at slot `i`, when it
+//! writes it (view creation and descriptor copies) and again when a draw
+//! reads it through a table and finds the slot changed.
 
 use std::sync::Mutex;
 
@@ -125,324 +125,15 @@ impl Made {
     }
 }
 
-/// Allocation and retirement counts for a heap's title-to-physical view map.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[allow(dead_code)] // stage 2 binds and reports the map
-pub(crate) struct ViewMapStats {
-    /// Most physical slots mapped at once.
-    pub high_water: u32,
-    /// Mappings that have not retired yet.
-    pub live: u32,
-    /// Requests that could not be given a physical slot.
-    pub exhausted: u64,
-}
-
-/// Dense allocation of physical slots for title descriptor indices. A title
-/// index keeps its slot across rewrites. Cleared mappings keep their slot until
-/// their [`ViewMapRetirement`] is dropped by `host::retire`, so submissions
-/// already recorded still resolve the old descriptor.
-pub(crate) struct ViewMapAllocator {
-    /// The CPU shadow of the GPU-visible map, indexed by title slot.
-    slots: Vec<u32>,
-    /// The title index owning each physical slot, if any.
-    owners: Vec<Option<u32>>,
-    /// Changes whenever a title index is allocated or rewritten, so a deferred
-    /// clear cannot retire a mapping that a later write has kept alive.
-    versions: Vec<u64>,
-    /// The next never-used physical slot in dense mode.
-    next: u32,
-    /// Retired physical slots, available for reuse.
-    free: Vec<u32>,
-    /// What an unmapped title index reads.
-    null: u32,
-    high_water: u32,
-    live: u32,
-    exhausted: u64,
-}
-
-impl ViewMapAllocator {
-    /// A map for `title_count` title indices and `physical_count` static slots.
-    /// Heaps with room for every title index start in identity mode; capped
-    /// heaps start with every entry at `null` and allocate densely on demand.
-    fn new(title_count: u32, physical_count: u32, null: u32) -> Self {
-        assert!(
-            null != 0 && physical_count <= null,
-            "the null slot is outside the static slots"
-        );
-        let identity = title_count <= physical_count;
-        let mut slots = vec![null; title_count as usize];
-        if identity {
-            for (slot, mapped) in slots.iter_mut().enumerate() {
-                *mapped = slot as u32;
-            }
-        }
-        let mut owners = vec![None; physical_count as usize];
-        if identity {
-            for (owner, slot) in owners.iter_mut().zip(&slots) {
-                *owner = Some(*slot);
-            }
-        }
-        let live = if identity { title_count } else { 0 };
-        Self {
-            slots,
-            owners,
-            versions: vec![0; title_count as usize],
-            next: if identity { title_count } else { 0 },
-            free: Vec::new(),
-            null,
-            high_water: live,
-            live,
-            exhausted: 0,
-        }
-    }
-
-    /// The current mapping, without allocating. `None` is an unmapped or out
-    /// of-range title index; callers must not turn it into a null descriptor
-    /// for a valid view without reporting the allocation failure.
-    fn slot(&self, title: u32) -> Option<u32> {
-        self.slots
-            .get(title as usize)
-            .copied()
-            .filter(|&slot| slot != self.null)
-    }
-
-    /// A stable mapping for `title`, allocating a dense static slot if needed.
-    fn allocate(&mut self, title: u32) -> Option<u32> {
-        if title as usize >= self.slots.len() {
-            return None;
-        }
-        if self.slots[title as usize] != self.null {
-            self.versions[title as usize] = self.versions[title as usize].wrapping_add(1);
-            return Some(self.slots[title as usize]);
-        }
-        let physical = if self.next < self.owners.len() as u32 {
-            let slot = self.next;
-            self.next += 1;
-            Some(slot)
-        } else {
-            self.free.pop()
-        };
-        let Some(physical) = physical else {
-            self.exhausted += 1;
-            return None;
-        };
-        debug_assert_eq!(self.owners[physical as usize], None);
-        self.slots[title as usize] = physical;
-        self.owners[physical as usize] = Some(title);
-        self.versions[title as usize] = self.versions[title as usize].wrapping_add(1);
-        self.live += 1;
-        self.high_water = self.high_water.max(self.live);
-        Some(physical)
-    }
-
-    /// Gives a mapping back. False if it was already cleared or no longer owns
-    /// this physical slot.
-    #[allow(dead_code)]
-    fn retire(&mut self, title: u32, physical: u32, version: u64) -> bool {
-        if self.slots.get(title as usize) != Some(&physical)
-            || self.owners.get(physical as usize).copied().flatten() != Some(title)
-            || self.versions.get(title as usize) != Some(&version)
-        {
-            return false;
-        }
-        self.slots[title as usize] = self.null;
-        self.owners[physical as usize] = None;
-        self.live -= 1;
-        self.free.push(physical);
-        true
-    }
-
-    fn stats(&self) -> ViewMapStats {
-        ViewMapStats {
-            high_water: self.high_water,
-            live: self.live,
-            exhausted: self.exhausted,
-        }
-    }
-}
-
-/// The GPU-visible map and its allocation state. The upload mapping is written
-/// one aligned dword at a time, as the strides table is: a submission sees the
-/// old or the new mapping, never half of one.
-pub(crate) struct ViewMap {
-    buffer: ID3D12Resource,
-    gpu: u64,
-    data: usize,
-    allocator: std::sync::Arc<Mutex<ViewMapAllocator>>,
-    warned: std::sync::Once,
-}
-
-impl ViewMap {
-    fn new(
-        host: &crate::host::Host,
-        title_count: u32,
-        physical_count: u32,
-        null: u32,
-    ) -> Option<Self> {
-        if title_count > victory_shader::emit::SLOT_VIEW_MAP_COUNT
-            || physical_count > null
-            || null == 0
-        {
-            return None;
-        }
-        let allocator = ViewMapAllocator::new(title_count, physical_count, null);
-        let words = victory_shader::emit::SLOT_VIEW_MAP_COUNT as usize;
-        let (buffer, data) = host.upload_buffer(words as u64 * 4)?;
-        // SAFETY: the whole upload mapping, and the initial map's `title_count`
-        // dwords. Every other title index stays at the shader's null slot.
-        let mut initial = vec![null; words];
-        initial[..title_count as usize].copy_from_slice(&allocator.slots);
-        unsafe {
-            std::ptr::copy_nonoverlapping(initial.as_ptr(), data as *mut u32, words);
-        }
-        // SAFETY: the live upload buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        crate::host::name(&buffer, || "view map by title descriptor slot".to_owned());
-        Some(Self {
-            buffer,
-            gpu,
-            data: data as usize,
-            allocator: std::sync::Arc::new(Mutex::new(allocator)),
-            warned: std::sync::Once::new(),
-        })
-    }
-
-    /// A stable physical slot for a title index, publishing it to the GPU.
-    fn allocate(&self, title: u32) -> Option<u32> {
-        let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
-        let before = allocator.slot(title);
-        let physical = allocator.allocate(title);
-        if let Some(physical) = physical
-            && before != Some(physical)
-        {
-            // SAFETY: `title` was checked by the allocator, inside the mapping;
-            // one aligned dword is published atomically to the GPU.
-            unsafe {
-                (self.data as *mut u32)
-                    .add(title as usize)
-                    .write_volatile(physical)
-            };
-        }
-        if physical.is_none() && (title as usize) < allocator.slots.len() {
-            self.warned.call_once(|| {
-                tracing::warn!(
-                    title,
-                    live = allocator.live,
-                    physical = allocator.owners.len(),
-                    "no physical view slot for a valid title descriptor (VICTORY_VIEW_REMAP)"
-                );
-            });
-        }
-        physical
-    }
-
-    fn slot(&self, title: u32) -> Option<u32> {
-        self.allocator
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .slot(title)
-    }
-
-    /// The title index currently owning `physical`, for diagnostics.
-    #[cfg(feature = "diagnostics")]
-    fn owner(&self, physical: u32) -> Option<u32> {
-        self.allocator
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .owners
-            .get(physical as usize)
-            .copied()
-            .flatten()
-    }
-
-    /// Reserves the current mapping for retirement. The map is not cleared or
-    /// reused until the returned guard is dropped.
-    fn clear(&self, title: u32) -> Option<ViewMapRetirement> {
-        let allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
-        let physical = allocator.slot(title)?;
-        let version = allocator.versions[title as usize];
-        Some(ViewMapRetirement {
-            _buffer: self.buffer.clone(),
-            data: self.data,
-            allocator: std::sync::Arc::clone(&self.allocator),
-            title,
-            physical,
-            version,
-            done: false,
-        })
-    }
-
-    fn stats(&self) -> ViewMapStats {
-        self.allocator
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .stats()
-    }
-}
-
-/// A mapping kept live until `host::retire` drops it. Dropping it directly is
-/// useful in allocator tests and performs exactly the same deferred cleanup.
-pub(crate) struct ViewMapRetirement {
-    /// Keeps the upload mapping alive until the deferred cleanup runs.
-    _buffer: ID3D12Resource,
-    data: usize,
-    allocator: std::sync::Arc<Mutex<ViewMapAllocator>>,
-    title: u32,
-    physical: u32,
-    version: u64,
-    done: bool,
-}
-
-impl ViewMapRetirement {
-    #[allow(dead_code)]
-    pub(crate) fn finish(mut self) {
-        if self.done {
-            return;
-        }
-        self.done = true;
-        let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
-        if allocator.retire(self.title, self.physical, self.version) {
-            // SAFETY: the allocator checked this title index; `_buffer` keeps
-            // the upload mapping live for the whole cleanup.
-            unsafe {
-                (self.data as *mut u32)
-                    .add(self.title as usize)
-                    .write_volatile(allocator.null)
-            };
-        }
-    }
-}
-
-impl Drop for ViewMapRetirement {
-    fn drop(&mut self) {
-        if !self.done {
-            let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
-            if allocator.retire(self.title, self.physical, self.version) {
-                // SAFETY: as in `finish`.
-                unsafe {
-                    (self.data as *mut u32)
-                        .add(self.title as usize)
-                        .write_volatile(allocator.null)
-                };
-            }
-        }
-    }
-}
-
 pub(crate) struct HostHeap {
     pub(crate) buffer_sweep: Mutex<crate::draw::BufferSweep>,
     pub(crate) buffer_frame: std::sync::atomic::AtomicU64,
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
     step: u32,
-    /// Descriptor indices the title owns, including those a capped host heap
-    /// can only reach through [`Self::view_map`].
-    title_count: u32,
-    /// Static physical slots available to the title-to-physical map, followed
-    /// by `dynamic`. All descriptor, twin, retention and stride state below is
-    /// indexed by these physical slots; title-index bookkeeping stays separate.
-    physical_count: u32,
-    /// Dynamic slots past `physical_count`: [`DYNAMIC`] in view heaps, none in
+    /// Slots mirroring the title's; view heaps have `dynamic` more.
+    count: u32,
+    /// Dynamic slots past `count`: [`DYNAMIC`] in view heaps, none in
     /// sampler heaps. (Upstream falls back to 2^16 on a capped host heap;
     /// ours keeps 2^18 there: 2^16 and 2^17 both ran out in this title.)
     dynamic: u32,
@@ -503,10 +194,6 @@ pub(crate) struct HostHeap {
     /// (`victory_shader::emit::SLOT_STRIDES`): an upload buffer of
     /// `SLOT_STRIDES_COUNT` dwords, its GPU address and its mapping.
     strides: Option<(ID3D12Resource, u64, usize)>,
-    /// GPU-resident title-index to physical-slot map (`VICTORY_VIEW_REMAP=1`).
-    /// Its upload buffer is visible to shaders through [`victory_shader::emit::SLOT_VIEW_MAP`]
-    /// once stage 2 binds that root SRV.
-    view_map: Option<ViewMap>,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
@@ -1746,16 +1433,10 @@ fn view_home(
 #[cfg(feature = "diagnostics")]
 pub(crate) fn describe_slots(words: &[u32]) -> Vec<(usize, u32, String)> {
     super::with_view_heap(|host| {
-        crate::host::indirects::slots(words, host.title_count, 6)
+        crate::host::indirects::slots(words, host.count, 6)
             .into_iter()
             .take(24)
-            .map(|(word, title)| {
-                let described = host
-                    .mapped_view(title)
-                    .and_then(|physical| host.describe_slot(physical))
-                    .unwrap_or_else(|| "null".into());
-                (word, title, described)
-            })
+            .map(|(word, slot)| (word, slot, host.describe_slot(slot).unwrap_or_default()))
             .collect()
     })
     .unwrap_or_default()
@@ -1768,7 +1449,7 @@ pub(crate) fn describe_slots(words: &[u32]) -> Vec<(usize, u32, String)> {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn shown_bytes(at: u32, n: u32) -> Option<(u32, Vec<u8>, u32)> {
     super::with_view_heap(|host| {
-        let own = host.physical_count + host.dynamic;
+        let own = host.count + host.dynamic;
         let end = if host.raw == 0 { own } else { host.raw + own };
         let at = if at >= own && at < host.raw {
             host.raw
@@ -1793,20 +1474,11 @@ pub(crate) fn slot_story(slot: u32) -> String {
     use windows::core::Interface;
     super::with_view_heap(|host| {
         let (index, twin) = if host.raw != 0 && slot >= host.raw { (slot - host.raw, true) } else { (slot, false) };
-        let mut text = if index < host.physical_count {
-            let title = host
-                .view_map
-                .as_ref()
-                .and_then(|map| map.owner(index))
-                .unwrap_or(index);
-            if title == index {
-                format!("title slot {title}, made from {}", host.describe_slot(index).unwrap_or_default())
-            } else {
-                format!("title slot {title} at physical {index}, made from {}", host.describe_slot(index).unwrap_or_default())
-            }
+        let mut text = if index < host.count {
+            format!("title slot {index}, made from {}", host.describe_slot(index).unwrap_or_default())
         } else {
-            let taken = host.next.lock().unwrap_or_else(|e| e.into_inner()).1.get((index - host.physical_count) as usize).copied();
-            format!("dynamic slot {} (taken {taken:?})", index - host.physical_count)
+            let taken = host.next.lock().unwrap_or_else(|e| e.into_inner()).1.get((index - host.count) as usize).copied();
+            format!("dynamic slot {} (taken {taken:?})", index - host.count)
         };
         if twin {
             let made = host.twins.get(index as usize).map(|t| t.load(Relaxed));
@@ -1908,14 +1580,6 @@ fn raw_twins() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_RAW_VIEWS").is_none_or(|v| v != "0"))
 }
 
-/// Whether title descriptor indices are resolved through a GPU-resident map.
-/// Only the exact value `1` enables it; every other value keeps stage 1's legacy
-/// identity path and allocates no map buffer.
-fn view_remap_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_REMAP").is_some_and(|v| v == "1"))
-}
-
 /// Picks, once, the null slot at the end of every host view heap and tells
 /// the translator now (`set_view_heap_limit`) instead of when the title's
 /// heap is made: a shader keeps the limit it was translated with, and the
@@ -1932,9 +1596,6 @@ fn view_remap_on() -> bool {
 pub(crate) fn probe_view_limit() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        // Translations must agree with the heaps even when this probe runs
-        // before a device or a title heap exists.
-        victory_shader::emit::set_view_remap(view_remap_on());
         let Some(host) = host() else { return };
         let fits = |count: u32| {
             // SAFETY: plain heap creation; the heap is released at once.
@@ -2039,13 +1700,12 @@ impl HostHeap {
         } else {
             victory_shader::emit::raw_views()
         };
-        let remap = !sampler && victory_shader::emit::view_remap();
         let extra = if sampler {
             0
         } else {
             dynamic_slots(count, null)
         };
-        let (heap, physical_count, size) = if null == 0 {
+        let (heap, count, size) = if null == 0 {
             match make(count + extra) {
                 Ok(heap) => (heap, count, count + extra),
                 Err(e) => {
@@ -2058,11 +1718,11 @@ impl HostHeap {
             let fitted = if count + extra <= null {
                 count
             } else {
-                // Stage 2 maps title indices into these static slots. Until then
-                // the legacy path leaves descriptors past the cap at null.
+                // shortcut: descriptors past the host's limit are left out; a title that reaches
+                // them needs remapping. They read the null slot instead.
                 tracing::warn!(
                     count,
-                    "host view heap capped at {size}; views past it are null without VICTORY_VIEW_REMAP"
+                    "host view heap capped at {size}; views past it read a null slot"
                 );
                 null - extra
             };
@@ -2103,38 +1763,17 @@ impl HostHeap {
                 Some((buffer, gpu, data as usize))
             })
             .flatten();
-        let view_map = if remap {
-            match ViewMap::new(host, count, physical_count, null) {
-                Some(map) => Some(map),
-                None => {
-                    tracing::warn!(
-                        title_count = count,
-                        physical_count,
-                        map_count = victory_shader::emit::SLOT_VIEW_MAP_COUNT,
-                        "VICTORY_VIEW_REMAP requested but no GPU view map could be made"
-                    );
-                    return None;
-                }
-            }
-        } else {
-            None
-        };
-        // With remapping off, keep the legacy allocation and scan sizes exactly
-        // as they were. With it on, title-index bookkeeping covers every title
-        // slot even when only a subset has a static physical slot.
-        let indexed_count = if remap { count } else { physical_count };
         let h = HostHeap {
             buffer_sweep: Mutex::default(),
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
             heap,
             cpu,
             step,
-            title_count: count,
-            physical_count,
+            count,
             dynamic: extra,
             sampler,
             raw,
-            twins: (0..if raw == 0 { 0 } else { physical_count + extra })
+            twins: (0..if raw == 0 { 0 } else { count + extra })
                 .map(|_| std::sync::atomic::AtomicBool::new(false))
                 .collect(),
             #[cfg(feature = "diagnostics")]
@@ -2145,25 +1784,22 @@ impl HostHeap {
             })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
-            made: Made::new(physical_count as usize),
-            quick: (0..physical_count)
+            made: Made::new(count as usize),
+            quick: (0..count)
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
             copied: Mutex::new(Vec::new()),
             waiting: Mutex::default(),
             away: Mutex::default(),
-            kept: (0..physical_count + extra)
-                .map(|_| Mutex::new(None))
-                .collect(),
+            kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
             next: Mutex::new((0, vec![false; extra as usize])),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
-            view_map,
-            buffers: Slots::new(indexed_count as usize),
-            changed: Slots::new(indexed_count as usize),
+            buffers: Slots::new(count as usize),
+            changed: Slots::new(count as usize),
             textures: Mutex::default(),
-            tabled: (0..if sampler { 0 } else { indexed_count })
+            tabled: (0..if sampler { 0 } else { count })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
             placed: {
@@ -2184,11 +1820,6 @@ impl HostHeap {
         let started = std::time::Instant::now();
         if let Err(e) = h.fill_null(kind, size) {
             tracing::warn!(error = %e, "host descriptor heap not made null");
-            if remap {
-                // A map must never publish a physical slot whose descriptor
-                // was not safely initialized.
-                return None;
-            }
         }
         tracing::debug!(
             ms = started.elapsed().as_millis(),
@@ -2338,114 +1969,13 @@ impl HostHeap {
         self.free
             .fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
         *next = ((first + n) % end) as u32;
-        Some(self.physical_count + first as u32)
+        Some(self.count + first as u32)
     }
 
-    /// Descriptor indices owned by the title, whether or not a portable host
-    /// heap has a physical slot for each one.
-    pub(crate) fn title_count(&self) -> u32 {
-        self.title_count
-    }
-
-    /// Title indices covered by bookkeeping and raw-write scans. This is the
-    /// full title count with remapping, and the legacy mirrored count without.
-    pub(crate) fn indexed_title_count(&self) -> u32 {
-        if self.view_map.is_some() {
-            self.title_count
-        } else {
-            self.physical_count
-        }
-    }
-
-    /// Static physical slots available to the view map, before dynamic slots.
-    #[allow(dead_code)]
-    pub(crate) fn physical_count(&self) -> u32 {
-        self.physical_count
-    }
-
-    /// A stable physical slot for title index `title`, publishing the mapping
-    /// to the GPU before its descriptor is made. Legacy heaps keep identity
-    /// mappings. `None` is an explicit allocation failure, never a mapping to
-    /// the null slot for a valid descriptor.
-    pub(crate) fn map_view(&self, title: u32) -> Option<u32> {
-        if title >= self.indexed_title_count() {
-            return None;
-        }
-        match &self.view_map {
-            Some(map) => map.allocate(title),
-            None if title < self.physical_count => Some(title),
-            None => {
-                static WARNED: std::sync::Once = std::sync::Once::new();
-                WARNED.call_once(|| {
-                    tracing::warn!(
-                        title,
-                        count = self.physical_count,
-                        "title slot past the host heap (VICTORY_VIEW_REMAP is off)"
-                    );
-                });
-                None
-            }
-        }
-    }
-
-    /// The current physical slot for a title index without allocating one.
-    pub(crate) fn mapped_view(&self, title: u32) -> Option<u32> {
-        if title >= self.indexed_title_count() {
-            return None;
-        }
-        match &self.view_map {
-            Some(map) => map.slot(title),
-            None => (title < self.physical_count).then_some(title),
-        }
-    }
-
-    /// Clears a mapped physical descriptor and defers giving its mapping and
-    /// slot back until submissions already recorded have finished.
-    pub(crate) fn clear_view(&self, title: u32) -> Option<u32> {
-        let (physical, retired) = self.take_clear(title)?;
-        if let Some(retired) = retired {
-            crate::host::retire(retired);
-        }
-        Some(physical)
-    }
-
-    /// The clear itself, with its retirement guard still in hand. The guard is
-    /// captured under the physical slot's lock: a rewrite that arrives after
-    /// this point bumps the map version and cancels the deferred retirement.
-    fn take_clear(&self, title: u32) -> Option<(u32, Option<ViewMapRetirement>)> {
-        let physical = self.mapped_view(title)?;
-        let held = self.made.lock(physical);
-        if self.mapped_view(title) != Some(physical) {
-            return None;
-        }
-        let retired = match &self.view_map {
-            Some(map) => Some(map.clear(title)?),
-            None => None,
-        };
-        let shown = self.made.get(physical).unwrap_or(0);
-        self.unmake(physical);
-        if shown == 0 {
-            // A mapping may have been reserved before its descriptor was
-            // made, or may currently show a neutral texture.
-            self.make_null(physical);
-        }
-        drop(held);
-        Some((physical, retired))
-    }
-
-    /// The GPU address of the title-to-physical map (view heaps with remapping).
-    pub(crate) fn view_map_gpu(&self) -> Option<u64> {
-        self.view_map.as_ref().map(|map| map.gpu)
-    }
-
-    /// The map's upload buffer, for a root signature or list to hold.
-    pub(crate) fn view_map_buffer(&self) -> Option<&ID3D12Resource> {
-        self.view_map.as_ref().map(|map| &map.buffer)
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn view_map_stats(&self) -> Option<ViewMapStats> {
-        self.view_map.as_ref().map(ViewMap::stats)
+    /// The title slots this heap has host slots for; fewer than the title's
+    /// when the host caps its size.
+    pub(crate) fn count(&self) -> u32 {
+        self.count
     }
 
     /// The GPU address of the table of element strides by title slot (view
@@ -2744,14 +2274,14 @@ impl HostHeap {
         [held, slots.len(), slots.len()]
     }
 
-    /// Whether the host slot mapped from title index `index` is made from the
-    /// very record the title has at `handle` now. Its host texture then exists
-    /// (a slot keeps what it views), so bringing that texture up to date takes no memory of
+    /// Whether host slot `index` is made from the very record the title
+    /// has at `handle` now. Its host texture then exists (a slot keeps what
+    /// it views), so bringing that texture up to date takes no memory of
     /// the card.
     pub(crate) fn texture_slot_made_from(&self, index: u32, handle: u64) -> bool {
-        let Some(physical) = self.mapped_view(index) else {
+        if index >= self.count {
             return false;
-        };
+        }
         // SAFETY: the handle is a descriptor slot in title memory.
         let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
         let key = u64::from(generation) << 32 | u64::from(i);
@@ -2763,13 +2293,11 @@ impl HostHeap {
         // slot is null and keeps nothing). The host copy of such a
         // texture is held by no slot, may have been let go, and would be
         // made anew here, with the card full.
-        if key == 0 || self.made.get(physical) != Some(key) {
+        if key == 0 || self.made.get(index) != Some(key) {
             return false;
         }
-        let _made = self.made.lock(physical);
-        self.map_view(index) == Some(physical)
-            && self.made.get(physical) == Some(key)
-            && self.kept_in(physical).is_some()
+        let _made = self.made.lock(index);
+        self.made.get(index) == Some(key) && self.kept_in(index).is_some()
     }
 
     /// Levels on demand (`crate::tiles`): makes again the host slots of the
@@ -2867,23 +2395,17 @@ impl HostHeap {
                 .collect()
         };
         let mut remade = 0;
-        for title in slots {
-            let Some(physical) = self.mapped_view(title) else {
-                continue;
-            };
-            let _made = self.made.lock(physical);
-            if self.map_view(title) != Some(physical) {
-                continue;
-            }
-            let Some(key) = self.made.get(physical).filter(|&key| key != 0) else {
+        for slot in slots {
+            let _made = self.made.lock(slot);
+            let Some(key) = self.made.get(slot).filter(|&key| key != 0) else {
                 continue;
             };
             let Some(view) = view_at(key as u32, (key >> 32) as u32) else {
                 continue;
             };
-            if let Some(kept) = make(&view, self.at(physical)) {
-                self.put(physical);
-                self.keep(physical, kept);
+            if let Some(kept) = make(&view, self.at(slot)) {
+                self.put(slot);
+                self.keep(slot, kept);
                 remade += 1;
             }
         }
@@ -2910,14 +2432,8 @@ impl HostHeap {
                 .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(AWAY_MS)
         });
-        let Some(physical) = self.mapped_view(index) else {
-            return false;
-        };
-        let _made = self.made.lock(physical);
-        if self.map_view(index) != Some(physical) {
-            return false;
-        }
-        let Some(key) = self.made.get(physical).filter(|&key| key != 0) else {
+        let _made = self.made.lock(index);
+        let Some(key) = self.made.get(index).filter(|&key| key != 0) else {
             return false;
         };
         let now = crate::host::now_ms();
@@ -2937,7 +2453,7 @@ impl HostHeap {
                 }
             }
         }
-        self.unmake(physical);
+        self.unmake(index);
         STALE[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         true
     }
@@ -2946,14 +2462,7 @@ impl HostHeap {
     /// at `handle` views, by an earlier view of it.
     pub(crate) fn texture_slot_shows_other(&self, index: u32, handle: u64) -> bool {
         let key = record_key(handle);
-        let Some(physical) = self.mapped_view(index) else {
-            return false;
-        };
-        let _made = self.made.lock(physical);
-        if self.map_view(index) != Some(physical) {
-            return false;
-        }
-        let Some(shown) = self.made.get(physical) else {
+        let Some(shown) = self.made.get(index) else {
             return false;
         };
         if key == 0 || shown == 0 || shown == key {
@@ -2994,22 +2503,16 @@ impl HostHeap {
         let (true, Some(view)) = (key != 0, view) else {
             return false;
         };
-        let Some(physical) = self.map_view(index) else {
-            return false;
-        };
         let stale = {
-            let _made = self.made.lock(physical);
-            if self.mapped_view(index) != Some(physical) || self.map_view(index) != Some(physical) {
-                return false;
-            }
-            let Some(shown) = self.made.get(physical) else {
+            let _made = self.made.lock(index);
+            let Some(shown) = self.made.get(index) else {
                 return false;
             };
             if shown == key {
                 return false;
             }
             // (As `mirror`.)
-            let stale = self.note_buffer(index, Some(physical), Some(&view), true);
+            let stale = self.note_buffer(index, Some(&view), true);
             let old = view_at(shown as u32, (shown >> 32) as u32);
             let kept = old.is_some_and(|old| match kin(&old, &view) {
                 Kin::Same => true,
@@ -3017,14 +2520,14 @@ impl HostHeap {
             });
             if shown == 0 || !kept {
                 #[cfg(feature = "diagnostics")]
-                note_before(physical, shown, "neutral");
-                self.quick_is(physical, 0);
-                self.made.set(physical, 0);
-                let kept = neutral_for(&view, self.at(physical));
-                self.put(physical);
-                self.clear_twin(physical);
+                note_before(index, shown, "neutral");
+                self.quick_is(index, 0);
+                self.made.set(index, 0);
+                let kept = neutral_for(&view, self.at(index));
+                self.put(index);
+                self.clear_twin(index);
                 LATE[3].fetch_add(u64::from(kept.is_some()), Relaxed);
-                self.keep(physical, kept);
+                self.keep(index, kept);
             }
             stale
         };
@@ -3064,7 +2567,7 @@ impl HostHeap {
     pub(crate) fn mirror_after(&self, list: &crate::host::HostList, index: u32, handle: u64) {
         if show_after()
             && !crate::texture::BAKING.get()
-            && index < self.indexed_title_count()
+            && index < self.count
             && !self.texture_slot_made_from(index, handle)
             && let Some(view) = super::view(handle)
             && let Some(View::Shader(resource, _)) = placed_texture(&view).or(Some(view))
@@ -3181,7 +2684,7 @@ impl HostHeap {
     /// [`HostHeap::publish_uploaded_slot`] exposes the real descriptor and
     /// updates `Spans`/stride tracking once the GPU copy finishes.
     pub(crate) fn prepare_bake_slot(&self, index: u32, handle: u64) -> Option<(View, u64)> {
-        if index >= self.indexed_title_count() {
+        if index >= self.count {
             return None;
         }
         let key = record_key(handle);
@@ -3195,30 +2698,27 @@ impl HostHeap {
     /// bake upload has completed on the GPU, updating `Spans`/stride tracking
     /// without re-queuing the slot in `TextureQueue`.
     pub(crate) fn publish_uploaded_slot(&self, index: u32, handle: u64, key: u64) -> bool {
-        if index >= self.indexed_title_count() || key == 0 || record_key(handle) != key {
+        if index >= self.count || key == 0 {
             return false;
         }
-        let Some(physical) = self.map_view(index) else {
-            return false;
-        };
         let (published, stale) = {
-            let _made = self.made.lock(physical);
-            if self.mapped_view(index) != Some(physical) || self.map_view(index) != Some(physical) {
+            let _made = self.made.lock(index);
+            if self.made.get(index) == Some(key) {
                 return false;
             }
-            if self.made.get(physical) == Some(key) {
+            if record_key(handle) != key {
                 return false;
             }
             let Some(view) = view_at(key as u32, (key >> 32) as u32) else {
                 return false;
             };
-            let stale = self.note_buffer(index, Some(physical), Some(&view), true);
-            if let Some(kept) = make(&view, self.at(physical)) {
-                self.put(physical);
-                self.quick_is(physical, 0);
-                self.clear_twin(physical);
-                self.made.set(physical, key);
-                self.keep(physical, kept);
+            let stale = self.note_buffer(index, Some(&view), true);
+            if let Some(kept) = make(&view, self.at(index)) {
+                self.put(index);
+                self.quick_is(index, 0);
+                self.clear_twin(index);
+                self.made.set(index, key);
+                self.keep(index, kept);
                 (true, stale)
             } else {
                 (false, stale)
@@ -3248,37 +2748,24 @@ impl HostHeap {
         let mut flipped = 0;
         let mut late_flipped = 0;
         for f in ready {
-            // Written again since, or made null: that write is in the queue.
-            // (A slot shown late is null until now.)
-            if f.key == 0 || record_key(f.handle) != f.key {
-                FLIPPED[1].fetch_add(1, Relaxed);
-                LATE[4].fetch_add(u64::from(f.late.is_some()), Relaxed);
-                continue;
-            }
-            let Some(view) = view_at(f.key as u32, (f.key >> 32) as u32) else {
-                continue;
-            };
-            let Some(physical) = self.map_view(f.index) else {
-                continue;
-            };
-            let _made = self.made.lock(physical);
-            if self.mapped_view(f.index) != Some(physical)
-                || self.map_view(f.index) != Some(physical)
-            {
-                continue;
-            }
-            let Some(shown) = self.made.get(physical) else {
+            let _made = self.made.lock(f.index);
+            let Some(shown) = self.made.get(f.index) else {
                 continue;
             };
             if shown == f.key {
                 continue;
             }
+            // Written again since, or made null: that write is in the queue.
+            // (A slot shown late is null until now.)
+            let view = view_at(f.key as u32, (f.key >> 32) as u32);
             let there = shown != 0 || f.late.is_some();
-            if !there {
+            let (true, true, Some(view)) =
+                (f.key != 0 && record_key(f.handle) == f.key, there, view)
+            else {
                 FLIPPED[1].fetch_add(1, Relaxed);
                 LATE[4].fetch_add(u64::from(f.late.is_some()), Relaxed);
                 continue;
-            }
+            };
             // Its memory went meanwhile: the texture pass finds that.
             if f.late.is_some()
                 && let View::Placed(_, resource, desc) = &view
@@ -3290,10 +2777,10 @@ impl HostHeap {
                     continue;
                 }
             }
-            if let Some(kept) = make(&view, self.at(physical)) {
+            if let Some(kept) = make(&view, self.at(f.index)) {
                 #[cfg(feature = "diagnostics")]
                 note_before(
-                    physical,
+                    f.index,
                     shown,
                     if f.late.is_some() {
                         "shown after its upload"
@@ -3301,12 +2788,12 @@ impl HostHeap {
                         "flip"
                     },
                 );
-                self.put(physical);
+                self.put(f.index);
                 #[cfg(feature = "diagnostics")]
                 let was = shown;
-                self.quick_is(physical, 0);
-                self.made.set(physical, f.key);
-                self.keep(physical, kept);
+                self.quick_is(f.index, 0);
+                self.made.set(f.index, f.key);
+                self.keep(f.index, kept);
                 #[cfg(feature = "diagnostics")]
                 if f.late.is_some() && was != 0 {
                     same_bytes(was, f.key);
@@ -3343,8 +2830,8 @@ impl HostHeap {
         }
     }
 
-    /// Makes physical host slot `index` null again, as it is before its view
-    /// is made: a null view of the kind it held. Under its lock ([`Made`]).
+    /// Makes host slot `index` null again, as it is before its view is
+    /// made: a null view of the kind it held. Under its lock ([`Made`]).
     fn unmake(&self, index: u32) {
         self.quick_is(index, 0);
         let Some(key) = self.made.get(index) else {
@@ -3368,16 +2855,13 @@ impl HostHeap {
     /// what they were made from then, become null. None of their locks is
     /// held here; one made from another record meanwhile is left as it is.
     fn unmake_stale(&self, index: u32, stale: Vec<(u32, u64)>) {
-        for (title, key) in stale {
-            if title == index || key == 0 {
+        for (slot, key) in stale {
+            if slot == index || key == 0 {
                 continue;
             }
-            let Some(physical) = self.mapped_view(title) else {
-                continue;
-            };
-            let _made = self.made.lock(physical);
-            if self.mapped_view(title) == Some(physical) && self.made.get(physical) == Some(key) {
-                self.unmake(physical);
+            let _made = self.made.lock(slot);
+            if self.made.get(slot) == Some(key) {
+                self.unmake(slot);
             }
         }
     }
@@ -3497,13 +2981,7 @@ impl HostHeap {
     /// out of the queue of textures already, their host slots are the
     /// caller's to make null when it has let go of its own slot's lock
     /// ([`HostHeap::unmake_stale`]).
-    fn note_buffer(
-        &self,
-        index: u32,
-        physical: Option<u32>,
-        view: Option<&View>,
-        seen: bool,
-    ) -> Vec<(u32, u64)> {
+    fn note_buffer(&self, index: u32, view: Option<&View>, seen: bool) -> Vec<(u32, u64)> {
         if self.sampler {
             return Vec::new();
         }
@@ -3570,13 +3048,7 @@ impl HostHeap {
                     // them comes by here before it makes the slot.)
                     stale
                         .into_iter()
-                        .map(|title| {
-                            let key = self
-                                .mapped_view(title)
-                                .and_then(|physical| self.made.get(physical))
-                                .unwrap_or(0);
-                            (title, key)
-                        })
+                        .map(|slot| (slot, self.made.get(slot).unwrap_or(0)))
                         .collect()
                 }
                 None => {
@@ -3593,9 +3065,7 @@ impl HostHeap {
             }
         }
         let (stride, kind) = view.map_or((None, 0), view_stride_and_kind);
-        if let Some(physical) = physical {
-            self.write_stride(physical, stride.unwrap_or(0) | kind);
-        }
+        self.write_stride(index, stride.unwrap_or(0) | kind);
         let was = if stride.is_some() {
             self.buffers.put(index);
             true
@@ -3608,8 +3078,8 @@ impl HostHeap {
         stale
     }
 
-    /// Writes `word` (stride | format kind) for physical view-heap slot
-    /// `index` into the host's [`victory_shader::emit::SLOT_STRIDES`] table.
+    /// Writes `word` (stride | format kind) for view-heap slot `index` into
+    /// the host's [`victory_shader::emit::SLOT_STRIDES`] table.
     #[inline]
     fn write_stride(&self, index: u32, word: u32) {
         if let Some((_, _, data)) = &self.strides
@@ -3627,7 +3097,7 @@ impl HostHeap {
     ///
     /// [`dynamic`]: HostHeap::dynamic
     pub(crate) fn release(&self, first: u32, n: u32) {
-        let Some(at) = first.checked_sub(self.physical_count) else {
+        let Some(at) = first.checked_sub(self.count) else {
             return;
         };
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
@@ -4058,7 +3528,7 @@ impl HostHeap {
         if copied.is_empty() {
             // Nothing there: a slot never looked at that holds nothing is
             // as it was.
-            copied.resize(self.indexed_title_count() as usize * step, 0);
+            copied.resize(self.count as usize * step, 0);
         }
         let (at, len) = (copied.as_mut_ptr(), copied.len());
         Copied {
@@ -4121,180 +3591,162 @@ impl HostHeap {
         out
     }
 
-    /// Makes the physical slot mapped from title index `index` from the record
-    /// the title has at `handle` if it changed since, and returns that view. Buffer
+    /// Makes host slot `index` from the record the title has at `handle`
+    /// if it changed since, and returns the view recorded there. Buffer
     /// views are made only for draws (`for_draw`), which also copy their
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
-        if index >= self.indexed_title_count() {
+        if index >= self.count {
+            // Diagnostic (NVIDIA heap cap): the highest title slot past the
+            // host heap seen so far.
+            static HIGHEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if HIGHEST.fetch_max(index, std::sync::atomic::Ordering::Relaxed) < index {
+                tracing::warn!(
+                    index,
+                    count = self.count,
+                    for_draw,
+                    "title slot past the host heap"
+                );
+            }
             return None;
         }
         // SAFETY: the handle is a descriptor slot in title memory.
         let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
-        let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
-        let Some(view) = view else {
-            // Not a view of ours (never written, or of a resource the title
-            // released): retire a remapped slot, or clear its legacy identity
-            // descriptor. The retirement guard keeps the physical slot alive
-            // for submissions that already recorded its map entry.
-            if let Some(physical) = self.clear_view(index) {
-                let _ = self.note_buffer(index, Some(physical), None, false);
-            } else if for_draw {
-                // Left for later and stale since: out of the sets. An
-                // unmapped title slot has no physical stride entry to clear.
-                let _ = self.note_buffer(index, None, None, false);
-            }
-            return None;
-        };
-
-        // Allocate and publish before making the descriptor. A failed
-        // allocation is reported by `ViewMap::allocate`; never fall back to a
-        // different title slot or silently make an unrelated descriptor.
-        let physical = self.map_view(index)?;
-        // Made from this record, and nothing has changed it: most of the asks,
-        // from five recording threads, behind one lock while another held it
-        // to make a descriptor (15 % of a recording thread's time in the
-        // opening, profile cpu-1).
-        if quick_mirror()
+        // Made from this record, and nothing has changed it: most of the
+        // asks, from five recording threads, behind one lock while another
+        // held it to make a descriptor (15 % of a recording thread's time in
+        // the opening, profile cpu-1).
+        if tag == VIEW_TAG
+            && quick_mirror()
             && self
                 .quick
-                .get(physical as usize)
+                .get(index as usize)
                 .is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
+            && let Some(view) = view_at(i, generation)
         {
             return Some(view);
         }
-
-        loop {
-            let physical = self.map_view(index)?;
-            let held = self.made.lock(physical);
-            // A clear may have completed between allocation and locking. Do
-            // not touch a physical slot that now belongs to another title.
-            if self.mapped_view(index) != Some(physical) {
-                drop(held);
-                continue;
+        let held = self.made.lock(index);
+        let shown = self.made.get(index).unwrap_or(0);
+        let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
+        let Some(view) = view else {
+            // Not a view of ours (never written, or of a resource the
+            // title released): nothing to read.
+            if shown != 0 {
+                self.quick_is(index, 0);
+                self.made.set(index, 0);
+                self.make_null(index);
+                let _ = self.note_buffer(index, None, false);
+            } else if for_draw {
+                // Left for later and stale since: out of the sets and the stride table.
+                let _ = self.note_buffer(index, None, false);
             }
-            // Under the same lock as `take_clear`: a rewrite from here on
-            // changes the map version and cancels an older deferred clear.
-            if self.map_view(index) != Some(physical) {
-                drop(held);
-                continue;
+            return None;
+        };
+        if shown != key {
+            // Views of other textures in the memory this one describes
+            // are stale: their host slots read nothing from here on, and
+            // let go of the host copies they held.
+            // (When this slot's lock is let go: a lock at a time.)
+            let stale = self.note_buffer(index, Some(&view), for_draw);
+            // A view of a texture object that has no host copy yet waits
+            // for it, as buffer views wait for a draw: the slot is made
+            // when the texture is first used (`super::make_waiting`), or
+            // here when a draw reads the slot through a table.
+            let waiting = if for_draw {
+                None
+            } else {
+                view.waiting_texture()
+            };
+            if let Some(texture) = waiting {
+                super::wait_for(texture, handle);
             }
-            let shown = self.made.get(physical).unwrap_or(0);
-            if shown != key {
-                // Views of other textures in the memory this one describes
-                // are stale: their host slots read nothing from here on, and
-                // let go of the host copies they held.
-                // (When this slot's lock is let go: a lock at a time.)
-                let stale = self.note_buffer(index, Some(physical), Some(&view), for_draw);
-                // A view of a texture object that has no host copy yet waits
-                // for it, as buffer views wait for a draw: the slot is made
-                // when the texture is first used (`super::make_waiting`), or
-                // here when a draw reads the slot through a table.
-                let waiting = if for_draw {
-                    None
-                } else {
-                    view.waiting_texture()
-                };
-                if let Some(texture) = waiting {
-                    super::wait_for(texture, handle);
+            let later = !for_draw && (view.is_buffer() || waiting.is_some());
+            // Another view of the placed texture the slot shows already (a
+            // title that streams a texture in writes its view again with
+            // more mips each time some arrive): the slot goes on showing
+            // the old view until a draw or the texture pass makes the new
+            // one and uploads what it shows. Made null here, the texture
+            // read as nothing for as long as it waited in the queue, every
+            // time it got sharper.
+            if later
+                && keep_views()
+                && let Some(old) = view_at(shown as u32, (shown >> 32) as u32)
+            {
+                let kin = kin(&old, &view);
+                if kin == Kin::Same {
+                    KEPT_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    drop(held);
+                    self.unmake_stale(index, stale);
+                    return Some(view);
                 }
-                let later = !for_draw && (view.is_buffer() || waiting.is_some());
-                // Another view of the placed texture the slot shows already
-                // (a title that streams a texture in writes its view again
-                // with more mips each time some arrive): the slot goes on
-                // showing the old view until a draw or the texture pass makes
-                // the new one and uploads what it shows. Made null here, the
-                // texture reads as nothing for as long as it waited in the
-                // queue, every time it got sharper.
-                if later
-                    && keep_views()
-                    && let Some(old) = view_at(shown as u32, (shown >> 32) as u32)
-                {
-                    let kin = kin(&old, &view);
-                    if kin == Kin::Same {
-                        KEPT_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                // And of another texture that can stand for it
+                // ([`keep_shown`]): black, then grey for a frame or two is
+                // what popped.
+                if is_texture_view(&old) {
+                    let kept = kin.kept(keep_shown());
+                    rewritten(kin, kept);
+                    if kept {
                         drop(held);
                         self.unmake_stale(index, stale);
                         return Some(view);
                     }
-                    // And of another texture that can stand for it
-                    // ([`keep_shown`]): black, then grey for a frame or two is
-                    // what popped.
-                    if is_texture_view(&old) {
-                        let kept = kin.kept(keep_shown());
-                        rewritten(kin, kept);
-                        if kept {
-                            drop(held);
-                            self.unmake_stale(index, stale);
-                            return Some(view);
-                        }
-                    }
                 }
-                #[cfg(feature = "diagnostics")]
-                if !self.sampler && is_texture_view(&view) {
-                    note_before(
-                        physical,
-                        shown,
-                        if later { "null, waits" } else { "at once" },
-                    );
-                }
-                self.quick_is(physical, 0);
-                self.made.set(physical, if later { 0 } else { key });
-                let kept = if later {
-                    None
-                } else {
-                    make_twinned(&view, self.at(physical), self.twin(physical))
-                };
-                if kept.is_none() && !self.sampler {
-                    null_for(&view, self.at(physical));
-                }
-                if kept.is_some() || !self.sampler {
-                    self.put(physical);
-                }
-                self.twin_made(physical, kept.is_some() && twinned(&view));
-                self.keep(physical, kept.flatten());
-                self.quick_is(physical, if later { 0 } else { key });
-                drop(held);
-                self.unmake_stale(index, stale);
             }
-            return Some(view);
+            #[cfg(feature = "diagnostics")]
+            if !self.sampler && is_texture_view(&view) {
+                note_before(index, shown, if later { "null, waits" } else { "at once" });
+            }
+            self.quick_is(index, 0);
+            self.made.set(index, if later { 0 } else { key });
+            let kept = if later {
+                None
+            } else {
+                make_twinned(&view, self.at(index), self.twin(index))
+            };
+            if kept.is_none() && !self.sampler {
+                null_for(&view, self.at(index));
+            }
+            if kept.is_some() || !self.sampler {
+                self.put(index);
+            }
+            self.twin_made(index, kept.is_some() && twinned(&view));
+            self.keep(index, kept.flatten());
+            self.quick_is(index, if later { 0 } else { key });
+            drop(held);
+            self.unmake_stale(index, stale);
         }
+        Some(view)
     }
 
-    /// Whether title index `index` was made from no record: what
-    /// [`HostHeap::mirror`] would find before it did nothing for one that holds
-    /// no view.
+    /// Whether slot `index` was made from no record: what [`HostHeap::mirror`]
+    /// would find before it did nothing for one that holds no view.
     pub(crate) fn shows_none(&self, index: u32) -> bool {
-        self.mapped_view(index)
-            .and_then(|physical| self.made.get(physical))
-            .unwrap_or(0)
-            == 0
+        self.made.get(index).unwrap_or(0) == 0
     }
 
-    /// Physical slot `index` is made from record `key` and stays so (0: not).
-    /// Under the lock of `made`.
+    /// Slot `index` is made from record `key` and stays so (0: not). Under
+    /// the lock of `made`.
     fn quick_is(&self, index: u32, key: u64) {
         if let Some(quick) = self.quick.get(index as usize) {
             quick.store(key, std::sync::atomic::Ordering::Release);
         }
     }
 
-    /// Whether title index `index` is backed by a made host descriptor (tests).
+    /// Whether slot `index` is backed by a made host descriptor (tests).
     #[cfg(test)]
     pub(crate) fn made(&self, index: u32) -> bool {
-        self.mapped_view(index)
-            .and_then(|physical| self.made.get(physical))
-            .is_some_and(|key| key != 0)
+        self.made.get(index).is_some_and(|key| key != 0)
     }
 
-    /// Whether title index `index` shows `buffer`; `None` if it shows no
+    /// Whether host slot `index` shows `buffer`; `None` if it shows no
     /// resource (diagnostics: a buffer view's slot must show the host copy
     /// that is brought up to date for it).
     #[cfg(feature = "diagnostics")]
     pub(crate) fn shows(&self, index: u32, buffer: &ID3D12Resource) -> Option<bool> {
-        let shown = self.kept_in(self.mapped_view(index)?)?;
+        let shown = self.kept_in(index)?;
         Some(windows::core::Interface::as_raw(&shown) == windows::core::Interface::as_raw(buffer))
     }
 
@@ -4320,9 +3772,9 @@ impl HostHeap {
         }
     }
 
-    /// The view physical host slot `index` was made from, in a few words, with
-    /// the title and host addresses of a buffer view (diagnostics). "null" for
-    /// a slot never made or left null. Title indices must be mapped first.
+    /// The view host slot `index` was made from, in a few words, with the
+    /// title and host addresses of a buffer view (diagnostics). "null" for
+    /// a slot never made or left null.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn describe_slot(&self, index: u32) -> Option<String> {
         let key = self.made.get(index)?;
@@ -5938,498 +5390,6 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_capped_view_map_starts_at_the_null_slot() {
-        let map = ViewMapAllocator::new(8, 3, 99);
-        assert_eq!(map.slots, vec![99; 8]);
-        assert_eq!(map.stats(), ViewMapStats::default());
-    }
-
-    #[test]
-    fn a_larger_heap_keeps_identity_view_mappings() {
-        let mut map = ViewMapAllocator::new(4, 8, 99);
-        assert_eq!(map.slots, [0, 1, 2, 3]);
-        assert_eq!(map.allocate(3), Some(3));
-        assert_eq!(
-            map.allocate(4),
-            None,
-            "a title index outside the heap is not mapped"
-        );
-        assert_eq!(
-            map.stats(),
-            ViewMapStats {
-                high_water: 4,
-                live: 4,
-                exhausted: 0
-            }
-        );
-    }
-
-    #[test]
-    fn a_high_title_index_gets_a_dense_physical_slot() {
-        let mut map = ViewMapAllocator::new(1_000_001, 2, 999_999);
-        assert_eq!(map.allocate(1_000_000), Some(0));
-        assert_eq!(map.slot(1_000_000), Some(0));
-        assert_eq!(map.slot(0), None);
-    }
-
-    #[test]
-    fn view_rewrites_keep_their_mapping_and_slots_do_not_overlap() {
-        let mut map = ViewMapAllocator::new(16, 4, 99);
-        assert_eq!(map.allocate(7), Some(0));
-        assert_eq!(map.allocate(7), Some(0));
-        assert_eq!(map.allocate(8), Some(1));
-        assert_eq!(map.allocate(15), Some(2));
-        let owners: Vec<_> = map.owners.iter().flatten().copied().collect();
-        assert_eq!(owners, [7, 8, 15]);
-        assert_eq!(
-            map.stats(),
-            ViewMapStats {
-                high_water: 3,
-                live: 3,
-                exhausted: 0
-            }
-        );
-    }
-
-    #[test]
-    fn cleared_view_slots_are_reused_only_after_retirement() {
-        let mut map = ViewMapAllocator::new(8, 2, 99);
-        assert_eq!(map.allocate(5), Some(0));
-        let version = map.versions[5];
-        // The deferred guard has not run: the old submission still resolves it.
-        assert_eq!(map.slot(5), Some(0));
-        assert_eq!(map.stats().live, 1);
-        assert!(map.retire(5, 0, version));
-        assert_eq!(map.slot(5), None);
-        assert_eq!(map.stats().live, 0);
-        assert_eq!(map.allocate(6), Some(1), "never-used slots stay dense");
-        assert_eq!(
-            map.allocate(7),
-            Some(0),
-            "then the retired physical slot is reused"
-        );
-        assert!(!map.retire(5, 0, version), "a mapping is retired only once");
-    }
-
-    #[test]
-    fn a_rewrite_cancels_an_older_clear_retirement() {
-        let mut map = ViewMapAllocator::new(8, 2, 99);
-        assert_eq!(map.allocate(5), Some(0));
-        let old_version = map.versions[5];
-        assert_eq!(map.allocate(5), Some(0), "rewritten in place");
-        assert!(!map.retire(5, 0, old_version));
-        assert_eq!(map.slot(5), Some(0));
-        assert_eq!(map.stats().live, 1);
-    }
-
-    #[test]
-    fn view_map_exhaustion_is_reported_without_mapping_to_null() {
-        let mut map = ViewMapAllocator::new(4, 2, 99);
-        assert_eq!(map.allocate(0), Some(0));
-        assert_eq!(map.allocate(1), Some(1));
-        assert_eq!(map.allocate(2), None);
-        assert_eq!(map.allocate(3), None);
-        assert_eq!(map.slot(2), None);
-        assert_eq!(map.slot(3), None);
-        assert_eq!(
-            map.stats(),
-            ViewMapStats {
-                high_water: 2,
-                live: 2,
-                exhausted: 2
-            }
-        );
-    }
-
-    #[test]
-    fn the_gpu_view_map_publishes_entries_and_defers_clearing() {
-        let Some(host) = host() else { return };
-        let Some(map) = ViewMap::new(host, 8, 2, 99) else {
-            return;
-        };
-        assert_eq!(map.allocate(7), Some(0));
-        // SAFETY: inside the upload mapping kept by `map`.
-        let words = unsafe {
-            std::slice::from_raw_parts(
-                map.data as *const u32,
-                victory_shader::emit::SLOT_VIEW_MAP_COUNT as usize,
-            )
-        };
-        assert_eq!(words[0], 99);
-        assert_eq!(words[7], 0);
-        assert_eq!(
-            words[victory_shader::emit::SLOT_VIEW_MAP_COUNT as usize - 1],
-            99
-        );
-        let retired = map.clear(7).unwrap();
-        assert_eq!(
-            map.slot(7),
-            Some(0),
-            "recorded submissions still resolve the old slot"
-        );
-        retired.finish();
-        assert_eq!(map.slot(7), None);
-        // SAFETY: as above; the mapping is still live.
-        assert_eq!(
-            unsafe { (map.data as *const u32).add(7).read_volatile() },
-            99
-        );
-    }
-
-    /// A real D3D12 heap with a deliberately tiny physical area and a large
-    /// title index space, independent of the adapter's descriptor limit.
-    fn remapped_heap(
-        host: &crate::host::Host,
-        titles: u32,
-        physical: u32,
-        raw: u32,
-    ) -> Option<HostHeap> {
-        let null = if raw == 0 { physical } else { raw - 1 };
-        let size = if raw == 0 { physical + 1 } else { 2 * raw };
-        // SAFETY: plain shader-visible heap creation.
-        let heap: ID3D12DescriptorHeap = unsafe {
-            host.device
-                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                    NumDescriptors: size,
-                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                    NodeMask: 0,
-                })
-                .ok()?
-        };
-        // SAFETY: a live heap.
-        let (cpu, step) = unsafe {
-            (
-                heap.GetCPUDescriptorHandleForHeapStart().ptr,
-                host.device
-                    .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
-            )
-        };
-        let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * 4;
-        let (stride_buffer, data) = host.upload_buffer(bytes)?;
-        // SAFETY: the fresh upload mapping and a live buffer.
-        let strides = unsafe {
-            std::ptr::write_bytes(data, 0, bytes as usize);
-            let gpu = stride_buffer.GetGPUVirtualAddress();
-            Some((stride_buffer, gpu, data as usize))
-        };
-        let view_map = ViewMap::new(host, titles, physical, null)?;
-        let h = HostHeap {
-            buffer_sweep: Mutex::default(),
-            buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
-            heap,
-            cpu,
-            step,
-            title_count: titles,
-            physical_count: physical,
-            dynamic: 0,
-            sampler: false,
-            raw,
-            twins: (0..if raw == 0 { 0 } else { physical })
-                .map(|_| std::sync::atomic::AtomicBool::new(false))
-                .collect(),
-            #[cfg(feature = "diagnostics")]
-            written: (0..if crate::book::on() { size } else { 0 })
-                .map(|_| std::sync::atomic::AtomicU32::new(0))
-                .collect(),
-            made: Made::new(physical as usize),
-            quick: (0..physical)
-                .map(|_| std::sync::atomic::AtomicU64::new(0))
-                .collect(),
-            copied: Mutex::new(Vec::new()),
-            waiting: Mutex::default(),
-            away: Mutex::default(),
-            kept: (0..physical).map(|_| Mutex::new(None)).collect(),
-            next: Mutex::new((0, Vec::new())),
-            free: std::sync::atomic::AtomicU32::new(0),
-            too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
-            strides,
-            view_map: Some(view_map),
-            buffers: Slots::new(titles as usize),
-            changed: Slots::new(titles as usize),
-            textures: Mutex::default(),
-            tabled: (0..titles)
-                .map(|_| std::sync::atomic::AtomicU32::new(0))
-                .collect(),
-            placed: std::sync::Arc::new(Mutex::new(Spans::default())),
-        };
-        h.fill_null(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, size)
-            .ok()?;
-        Some(h)
-    }
-
-    /// Keep synthetic title memory alive for the process: `shadow::find`
-    /// caches windows by CPU address, and a later test must not inherit one
-    /// merely because the allocator reused this test's address.
-    fn test_memory() -> &'static [u64] {
-        Box::leak(vec![0u64; 1 << 11].into_boxed_slice())
-    }
-
-    fn constant_record(memory: &[u64], size: u32) -> [u32; 3] {
-        let address = (memory.as_ptr() as u64).next_multiple_of(4096);
-        let [i, generation] = super::super::words_for(View::Constant(address, size));
-        [VIEW_TAG, i, generation]
-    }
-
-    #[test]
-    fn a_large_title_heap_mirrors_its_last_slot_and_rewrites_in_place() {
-        let Some(host) = host() else { return };
-        let Some(heap) = remapped_heap(&host, 1_245_184, 2, 0) else {
-            return;
-        };
-        let last = heap.title_count - 1;
-        let memory = test_memory();
-        let first = constant_record(&memory, 256);
-        let handle = first.as_ptr() as u64;
-        assert!(
-            heap.mirror(last, handle, true).is_some(),
-            "a valid last-slot view"
-        );
-        assert_eq!(heap.map_view(last), Some(0));
-        assert_eq!(heap.mapped_view(0), None, "unmapped title slots stay null");
-        assert!(heap.made(last));
-        assert!(
-            heap.kept_in(0).is_some(),
-            "the valid view was not silently made null"
-        );
-        assert_eq!(
-            heap.quick[0].load(std::sync::atomic::Ordering::Acquire),
-            record_key(handle)
-        );
-        let descriptor = |slot| {
-            let mut bytes = [0u8; 32];
-            crate::host::read_into(heap.cpu(slot).ptr as *const u8, &mut bytes)
-                .then_some(bytes)
-                .expect("descriptor bytes")
-        };
-        let before = descriptor(0);
-
-        let second = constant_record(&memory, 512);
-        let handle = second.as_ptr() as u64;
-        heap.mirror(last, handle, true).expect("the rewritten view");
-        assert_eq!(
-            heap.mapped_view(last),
-            Some(0),
-            "rewrites keep their physical slot"
-        );
-        assert!(heap.made(last));
-        assert!(heap.kept_in(0).is_some());
-        assert_eq!(
-            heap.quick[0].load(std::sync::atomic::Ordering::Acquire),
-            record_key(handle)
-        );
-        assert_ne!(
-            descriptor(0),
-            before,
-            "the rewrite changed the physical descriptor"
-        );
-        assert_eq!(heap.view_map_stats().unwrap().live, 1);
-    }
-
-    #[test]
-    fn a_large_title_slot_raw_twin_uses_its_physical_slot() {
-        let Some(host) = host() else { return };
-        let Some(heap) = remapped_heap(&host, 1_245_184, 2, 4) else {
-            return;
-        };
-        let last = heap.title_count - 1;
-        let memory = test_memory();
-        let record = constant_record(&memory, 256);
-        heap.mirror(last, record.as_ptr() as u64, true).unwrap();
-        assert_eq!(heap.mapped_view(last), Some(0));
-        assert!(heap.twins[0].load(std::sync::atomic::Ordering::Acquire));
-        let bytes = |slot| {
-            let mut bytes = [0u8; 32];
-            crate::host::read_into(heap.cpu(slot).ptr as *const u8, &mut bytes).then_some(bytes)
-        };
-        assert_eq!(
-            bytes(0).expect("the physical descriptor"),
-            bytes(4).expect("its raw twin"),
-            "the physical slot's raw twin was made"
-        );
-        heap.clear_view(last).unwrap();
-        assert!(!heap.twins[0].load(std::sync::atomic::Ordering::Acquire));
-    }
-
-    #[test]
-    fn a_large_title_slot_can_be_published_after_a_bake_upload() {
-        let Some(host) = host() else { return };
-        let Some(heap) = remapped_heap(&host, 1_245_184, 2, 0) else {
-            return;
-        };
-        let last = heap.title_count - 1;
-        let memory = test_memory();
-        let record = constant_record(&memory, 256);
-        let handle = record.as_ptr() as u64;
-        let (_, key) = heap
-            .prepare_bake_slot(last, handle)
-            .expect("the title view");
-        assert_eq!(heap.mapped_view(last), None);
-        assert!(heap.publish_uploaded_slot(last, handle, key));
-        assert_eq!(heap.mapped_view(last), Some(0));
-        assert!(heap.texture_slot_made_from(last, handle));
-        assert!(heap.kept_in(0).is_some());
-    }
-
-    #[test]
-    fn a_large_title_slot_clear_does_not_recycle_an_in_flight_slot() {
-        let Some(host) = host() else { return };
-        let Some(heap) = remapped_heap(&host, 1_245_184, 2, 0) else {
-            return;
-        };
-        let last = heap.title_count - 1;
-        let memory = test_memory();
-        let record = constant_record(&memory, 256);
-        heap.mirror(last, record.as_ptr() as u64, true).unwrap();
-        let (physical, retired) = heap.take_clear(last).expect("clear the mapped slot");
-        assert_eq!(physical, 0);
-        assert!(!heap.made(last));
-        assert_eq!(
-            heap.mapped_view(last),
-            Some(0),
-            "recorded submissions still resolve it"
-        );
-
-        let other = constant_record(&memory, 512);
-        heap.mirror(last - 1, other.as_ptr() as u64, true).unwrap();
-        assert_eq!(
-            heap.mapped_view(last - 1),
-            Some(1),
-            "the pending slot is not reused"
-        );
-
-        retired.unwrap().finish();
-        assert_eq!(heap.mapped_view(last), None);
-        let third = constant_record(&memory, 768);
-        heap.mirror(last - 2, third.as_ptr() as u64, true).unwrap();
-        assert_eq!(
-            heap.mapped_view(last - 2),
-            Some(0),
-            "the retired slot is reusable afterwards"
-        );
-    }
-
-    #[test]
-    fn an_invalid_title_record_clears_its_mapping_without_immediate_reuse() {
-        let Some(host) = host() else { return };
-        let Some(heap) = remapped_heap(&host, 1_245_184, 1, 0) else {
-            return;
-        };
-        let last = heap.title_count - 1;
-        let memory = test_memory();
-        let record = constant_record(&memory, 256);
-        let handle = record.as_ptr() as u64;
-        heap.mirror(last, handle, true).unwrap();
-        // SAFETY: `handle` points at this test's live three-dword record.
-        unsafe { (handle as *mut u32).write_volatile(0) };
-        assert!(heap.mirror(last, handle, true).is_none());
-        assert!(!heap.made(last));
-        let pending = heap.mapped_view(last) == Some(0);
-        let other = constant_record(&memory, 512);
-        let next = heap.mirror(last - 1, other.as_ptr() as u64, true);
-        if pending {
-            assert!(next.is_none(), "a pending physical slot is not reused");
-            assert_eq!(heap.mapped_view(last - 1), None);
-        } else {
-            assert!(
-                next.is_some(),
-                "with no work in flight the slot may retire at once"
-            );
-            assert_eq!(heap.mapped_view(last - 1), Some(0));
-        }
-    }
-
-    #[test]
-    fn a_rewrite_cancels_a_pending_title_slot_clear() {
-        let Some(host) = host() else { return };
-        let Some(heap) = remapped_heap(&host, 1_245_184, 2, 0) else {
-            return;
-        };
-        let last = heap.title_count - 1;
-        let memory = test_memory();
-        let first = constant_record(&memory, 256);
-        heap.mirror(last, first.as_ptr() as u64, true).unwrap();
-        let (_, retired) = heap.take_clear(last).unwrap();
-        let second = constant_record(&memory, 512);
-        heap.mirror(last, second.as_ptr() as u64, true).unwrap();
-        retired.unwrap().finish();
-        assert_eq!(heap.mapped_view(last), Some(0));
-        assert!(heap.made(last));
-        assert!(heap.kept_in(0).is_some());
-    }
-
-    #[test]
-    fn a_large_title_slot_writes_its_stride_at_the_physical_slot() {
-        let Some(host) = host() else { return };
-        let Some(heap) = remapped_heap(&host, 1_245_184, 2, 0) else {
-            return;
-        };
-        let last = heap.title_count - 1;
-        let memory = test_memory();
-        let address = (memory.as_ptr() as u64).next_multiple_of(4096);
-        let resource: [u32; 14] = [1, 0, 0, 0, 4096, 0, 1, 1 | 1 << 16, 0, 1, 0, 1, 0, 0];
-        let mut desc = [0u32; 16];
-        desc[..10].copy_from_slice(&[59, 1, 5768, 0, 0, 0, 64, 0, 0, 0]);
-        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
-        let view = View::Placed(false, resource, desc);
-        assert_eq!(heap.map_view(last), Some(0));
-        assert!(
-            heap.note_buffer(last, Some(0), Some(&view), true)
-                .is_empty()
-        );
-        let data = heap.strides.as_ref().unwrap().2 as *const u32;
-        // SAFETY: both indices are inside the map's fixed `SLOT_STRIDES_COUNT`.
-        unsafe {
-            assert_eq!(
-                *data.add(0),
-                2 | victory_shader::emit::VIEW_INTEGER | victory_shader::emit::VIEW_SIGNED
-            );
-            assert_eq!(
-                *data.add(last as usize),
-                0,
-                "title indices are not stride slots"
-            );
-        }
-        assert_eq!(heap.buffer_slots(), vec![last]);
-        assert_eq!(heap.buffer_changes(), vec![last]);
-    }
-
-    #[test]
-    fn view_map_exhaustion_never_replaces_a_live_valid_view_with_null() {
-        let Some(host) = host() else { return };
-        let Some(heap) = remapped_heap(&host, 1_245_184, 1, 0) else {
-            return;
-        };
-        let last = heap.title_count - 1;
-        let memory = test_memory();
-        let first = constant_record(&memory, 256);
-        heap.mirror(last, first.as_ptr() as u64, true).unwrap();
-        let second = constant_record(&memory, 512);
-        assert!(
-            heap.mirror(last - 1, second.as_ptr() as u64, true)
-                .is_none()
-        );
-        assert_eq!(heap.mapped_view(last - 1), None);
-        assert!(heap.made(last));
-        assert!(heap.kept_in(0).is_some());
-        assert_eq!(heap.view_map_stats().unwrap().exhausted, 1);
-    }
-
-    #[test]
-    fn a_small_heap_keeps_legacy_counts_and_only_maps_when_enabled() {
-        let Some(heap) = HostHeap::new(false, 4) else {
-            return;
-        };
-        assert_eq!(heap.title_count(), 4);
-        assert_eq!(heap.physical_count(), 4);
-        assert_eq!(heap.indexed_title_count(), 4);
-        assert_eq!(
-            heap.view_map_stats().is_some(),
-            victory_shader::emit::view_remap()
-        );
-    }
-
     /// A view of a host copy that begins at a later level shows the same
     /// levels of it.
     #[test]
@@ -6680,9 +5640,7 @@ mod tests {
         // Made first: an allocation that fails on a removed device must not
         // end the test early.
         let (buffer, _) = host.upload_buffer(1 << 20).expect("an upload buffer");
-        // Keep the address unique for later tests: `shadow::find` caches
-        // windows by address after this allocation is dropped.
-        let memory = Box::leak(vec![0u8; 2 << 20].into_boxed_slice());
+        let memory = vec![0u8; 2 << 20];
         let at = (memory.as_ptr() as u64).next_multiple_of(64 << 10);
         for size in [969_472u32, 896_256] {
             assert!(make(&View::Constant(at, size), heap.cpu(0)).is_some());
@@ -7187,7 +6145,7 @@ mod tests {
             [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0],
             desc,
         );
-        assert!(heap.note_buffer(1, Some(1), Some(&view), false).is_empty());
+        assert!(heap.note_buffer(1, Some(&view), false).is_empty());
         let written = [(at, at + 0x1000)];
         // Waiting for its first upload: held, not uploaded, nothing done.
         assert_eq!(heap.slots_written_under(&written, 50, true), [1, 0, 0]);
@@ -7292,10 +6250,7 @@ mod tests {
             3, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0,
         ])
         .unwrap();
-        assert!(
-            heap.note_buffer(1, Some(1), Some(&view(at, 64)), false)
-                .is_empty()
-        );
+        assert!(heap.note_buffer(1, Some(&view(at, 64)), false).is_empty());
         let (queued, write) = heap.texture_slots_due(u64::MAX, 8).0[0];
         assert_eq!(queued, 1);
         heap.texture_slot_done(1, write, None);
@@ -7307,10 +6262,7 @@ mod tests {
         assert_eq!(slots(50), []);
         assert_eq!(slots(51), [1]);
         // A wider texture written at the same address: slot 1 is stale.
-        assert_eq!(
-            heap.note_buffer(2, Some(2), Some(&view(at, 128)), false),
-            [(1, 0)]
-        );
+        assert_eq!(heap.note_buffer(2, Some(&view(at, 128)), false), [(1, 0)]);
         assert_eq!(slots(u64::MAX), [2]);
     }
 
