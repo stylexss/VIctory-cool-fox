@@ -359,6 +359,28 @@ extern "system" fn removed_reason(_: This) -> HRESULT {
     S_OK
 }
 
+/// Slot `0x218` is opt-in until every compute program in the title's
+/// serialized pipeline set translates. The implementation stays available for
+/// focused tests; the gameplay profile keeps the previous, stable refusal.
+extern "system" fn deserialize_compute_checked(
+    this: This,
+    desc: *const pipeline::ComputeDescriptor,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ENABLED
+        .get_or_init(|| std::env::var_os("VICTORY_DESERIALIZE_COMPUTE").is_some_and(|v| v == "1"))
+    {
+        // SAFETY: the title's output local, as for the other creation methods.
+        if !out.is_null() {
+            unsafe { *out = std::ptr::null() };
+        }
+        return E_NOTIMPL;
+    }
+    pipeline::deserialize_compute(this, desc, iid, out)
+}
+
 /// IUnknown 3, object methods 4, device methods 76 (0x18-0x290), then the
 /// methods `ID3D12Device1` to `ID3D12Device8` add, in order: 3, 1, 3, 6, 9,
 /// 1, 2, 9 (0x298-0x3a0, the console's own among them), then those of
@@ -399,7 +421,7 @@ static FUNCTIONS: Table<160> = {
     f[57] = pipeline::deserialize_graphics as *const (); // 0x1c8
     f[61] = descriptor::create_sampler_x as *const (); // 0x1e8
     f[62] = pipeline::create_compute_x as *const (); // 0x1f0
-    f[67] = pipeline::deserialize_compute as *const (); // 0x218
+    f[67] = deserialize_compute_checked as *const (); // 0x218
     f[69] = object::ignore as *const (); // 0x228 debug error filter
     f[70] = descriptor::create_placed_srv as *const (); // 0x230
     f[71] = descriptor::create_placed_uav as *const (); // 0x238

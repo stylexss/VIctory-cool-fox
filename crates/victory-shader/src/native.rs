@@ -666,6 +666,8 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
         let sgprs = match root {
             RootType::Table => 1,
             RootType::Descriptor => 2,
+            RootType::Constants => u32::from(u.dwords),
+            RootType::ResourceHeap | RootType::SamplerHeap => 1,
             // The code holds its words; no user data.
             RootType::ImmediateSampler => 0,
             _ => return Err(Malformed("an FSPX resource of an unknown root type")),
@@ -1402,6 +1404,44 @@ mod tests {
                 threads: [8, 2, 1]
             })
         );
+    }
+
+    #[test]
+    fn fspx_constants_and_dynamic_heaps_have_root_parameters() {
+        let (packet, pipeline_metadata, code, _) = compute_blobs();
+        let mut metadata = vec![0u8; FSPX_RECORDS + 3 * FSPX_RECORD];
+        metadata[..4].copy_from_slice(&0x403u32.to_le_bytes());
+        let metadata_size = (metadata.len() - 0x14) as u32;
+        metadata[4..8].copy_from_slice(&metadata_size.to_le_bytes());
+        metadata[8..12].copy_from_slice(&1u32.to_le_bytes());
+        metadata[16] = 0x40;
+        for (i, (kind, root, dwords, user_data, slot)) in [
+            (2, 0, 8, 0, 0), // root constants
+            (0, 5, 4, 8, 1), // resource heap
+            (1, 6, 4, 9, 2), // sampler heap
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let e = &mut metadata[FSPX_RECORDS + i * FSPX_RECORD..][..FSPX_RECORD];
+            e[0] = 0x41;
+            e[4] = kind;
+            e[5] = root;
+            e[20] = dwords;
+            e[21] = user_data;
+            e[22] = slot;
+        }
+        let built = build_fspx(&packet, &pipeline_metadata, &code, &metadata).unwrap();
+        let programs = native_programs(&built).unwrap();
+        assert_eq!(programs.len(), 1);
+        let layout = &programs[0].layout;
+        assert_eq!(layout.len(), 3);
+        assert_eq!(layout[0].root, RootType::Constants);
+        assert_eq!(layout[0].sgprs, 8);
+        assert_eq!(layout[1].root, RootType::ResourceHeap);
+        assert_eq!(layout[1].sgprs, 1);
+        assert_eq!(layout[2].root, RootType::SamplerHeap);
+        assert_eq!(layout[2].sgprs, 1);
     }
 
     #[test]
